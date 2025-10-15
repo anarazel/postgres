@@ -153,8 +153,8 @@ const ShmemCallbacks CheckpointerShmemCallbacks = {
 	.init_fn = CheckpointerShmemInit,
 };
 
-/* interval for calling AbsorbSyncRequests in CheckpointWriteDelay */
-#define WRITES_PER_ABSORB		1000
+/* Checkpoint pages processed between checks for pending sync requests */
+#define PAGES_PER_ABSORB		1000
 
 /* Maximum number of checkpointer requests to process in one batch */
 #define CKPT_REQ_BATCH_SIZE 10000
@@ -773,11 +773,24 @@ FastCheckpointRequested(void)
 	return false;
 }
 
+/* Can we afford to sleep before writing more checkpoint buffers? */
+static bool
+ShouldDelayCheckpoint(int flags, double progress)
+{
+	return !(flags & CHECKPOINT_FAST) &&
+		!ShutdownXLOGPending &&
+		!ShutdownRequestPending &&
+		!FastCheckpointRequested() &&
+		IsCheckpointOnSchedule(progress);
+}
+
 /*
  * CheckpointWriteDelay -- control rate of checkpoint
  *
- * This function is called after each page write performed by
- * CheckPointBuffers(). It is responsible for throttling its write rate to hit
+ * This function is called after each batch of page writes performed by
+ * CheckPointBuffers(); npages is the number of pages the call represents
+ * (including pages that were scanned but did not need writing). It is
+ * responsible for throttling the checkpoint's write rate to hit
  * checkpoint_completion_target.
  *
  * The checkpoint request flags should be passed in; currently the only one
@@ -787,65 +800,62 @@ FastCheckpointRequested(void)
  * fraction between 0.0 meaning none, and 1.0 meaning all done.
  */
 void
-CheckpointWriteDelay(int flags, double progress)
+CheckpointWriteDelay(int flags, double progress, int npages)
 {
-	static int	absorb_counter = WRITES_PER_ABSORB;
+	static int	absorb_counter = PAGES_PER_ABSORB;
+
+	Assert(npages > 0);
 
 	/* Do nothing if checkpoint is being executed by non-checkpointer process */
 	if (!AmCheckpointerProcess())
 		return;
 
-	/*
-	 * Perform the usual duties and take a nap, unless we're behind schedule,
-	 * in which case we just try to catch up as quickly as possible.
-	 */
-	if (!(flags & CHECKPOINT_FAST) &&
-		!ShutdownXLOGPending &&
-		!ShutdownRequestPending &&
-		!FastCheckpointRequested() &&
-		IsCheckpointOnSchedule(progress))
+	if (ShouldDelayCheckpoint(flags, progress))
 	{
 		if (ConfigReloadPending)
 		{
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
-			/* update shmem copies of config variables */
 			UpdateSharedMemoryConfig();
 		}
-
-		AbsorbSyncRequests();
-		absorb_counter = WRITES_PER_ABSORB;
-
-		CheckArchiveTimeout();
-
-		/* Report interim statistics to the cumulative stats system */
 		pgstat_report_checkpointer();
 
 		/*
-		 * This sleep used to be connected to bgwriter_delay, typically 200ms.
-		 * That resulted in more frequent wakeups if not much work to do.
-		 * Checkpointer and bgwriter are no longer related so take the Big
-		 * Sleep.
+		 * Sleep for up to one interval per page processed. Recheck after each
+		 * interval so we can stop if we fall behind or need to hurry up.
 		 */
-		WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
-				  100,
-				  WAIT_EVENT_CHECKPOINT_WRITE_DELAY);
-		ResetLatch(MyLatch);
+		do
+		{
+			AbsorbSyncRequests();
+			CheckArchiveTimeout();
+
+			WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
+					  100, WAIT_EVENT_CHECKPOINT_WRITE_DELAY);
+			ResetLatch(MyLatch);
+
+			if (ProcSignalBarrierPending)
+				ProcessProcSignalBarrier();
+		} while (--npages > 0 && ShouldDelayCheckpoint(flags, progress));
+
+		absorb_counter = PAGES_PER_ABSORB;
 	}
-	else if (--absorb_counter <= 0)
+	else
 	{
 		/*
-		 * Absorb pending fsync requests after each WRITES_PER_ABSORB write
-		 * operations even when we don't sleep, to prevent overflow of the
-		 * fsync request queue.
+		 * When we don't sleep, absorb pending fsync requests once we've
+		 * processed at least PAGES_PER_ABSORB pages since the last absorb, to
+		 * keep the request queue from overflowing.
 		 */
-		AbsorbSyncRequests();
-		absorb_counter = WRITES_PER_ABSORB;
-	}
+		absorb_counter -= npages;
+		if (absorb_counter <= 0)
+		{
+			AbsorbSyncRequests();
+			absorb_counter = PAGES_PER_ABSORB;
+		}
 
-	/* Check for barrier events. */
-	if (ProcSignalBarrierPending)
-		ProcessProcSignalBarrier();
+		if (ProcSignalBarrierPending)
+			ProcessProcSignalBarrier();
+	}
 }
 
 /*

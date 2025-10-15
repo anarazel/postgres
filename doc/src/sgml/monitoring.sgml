@@ -8749,10 +8749,11 @@ FROM pg_stat_get_backend_idset() AS backendid;
       arg1 is the number that are currently dirty and need to be written.</entry>
     </row>
     <row>
-     <entry><literal>buffer-sync-written</literal></entry>
-     <entry><literal>(int)</literal></entry>
-     <entry>Probe that fires after each buffer is written during checkpoint.
-      arg0 is the ID number of the buffer.</entry>
+     <entry><literal>buffers-sync-written</literal></entry>
+     <entry><literal>(unsigned int)</literal></entry>
+     <entry>Probe that fires after each batch of dirty buffers is written
+      during a checkpoint. arg0 is the number of buffers written in the
+      batch, which can be one.</entry>
     </row>
     <row>
      <entry><literal>buffer-sync-done</literal></entry>
@@ -8837,17 +8838,17 @@ FROM pg_stat_get_backend_idset() AS backendid;
     </row>
     <row>
      <entry><literal>buffer-flush-start</literal></entry>
-     <entry><literal>(ForkNumber, BlockNumber, Oid, Oid, Oid)</literal></entry>
-     <entry>Probe that fires before issuing any write request for a shared
-      buffer.
-      arg0 and arg1 contain the fork and block numbers of the page.
+     <entry><literal>(ForkNumber, BlockNumber, Oid, Oid, Oid, unsigned int)</literal></entry>
+     <entry>Probe that fires before writing one or more consecutive blocks
+      from shared buffers. arg0 is the fork number and arg1 is the first
+      block number.
       arg2, arg3, and arg4 contain the tablespace, database, and relation OIDs
-      identifying the relation.</entry>
+      identifying the relation. arg5 is the number of blocks in the write.</entry>
     </row>
     <row>
      <entry><literal>buffer-flush-done</literal></entry>
-     <entry><literal>(ForkNumber, BlockNumber, Oid, Oid, Oid)</literal></entry>
-     <entry>Probe that fires when a write request is complete.  (Note
+     <entry><literal>(ForkNumber, BlockNumber, Oid, Oid, Oid, unsigned int)</literal></entry>
+     <entry>Probe that fires when a write request is complete. (Note
       that this just reflects the time to pass the data to the kernel;
       it's typically not actually been written to disk yet.)
       The arguments are the same as for <literal>buffer-flush-start</literal>.</entry>

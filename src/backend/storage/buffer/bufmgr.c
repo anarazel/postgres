@@ -131,6 +131,31 @@ typedef struct PrivateRefCountEntry
 	PrivateRefCountData data;
 } PrivateRefCountEntry;
 
+/*
+ * Used to write out multiple blocks at a time in a combined IO. buffers
+ * contains the buffers holding adjacent blocks of the same fork of the same
+ * relation.
+ */
+typedef struct WriteBuffersOperation
+{
+	SMgrRelation reln;
+	ForkNumber	forkno;
+	IOContext	io_context;
+
+	/*
+	 * While assembling the buffers, we keep track of the maximum LSN so that
+	 * we can flush WAL through this LSN before flushing the buffers.
+	 */
+	XLogRecPtr	max_lsn;
+
+	/* The number of valid entries in buffers */
+	uint32		n;
+	Buffer		buffers[FLEXIBLE_ARRAY_MEMBER];
+} WriteBuffersOperation;
+
+#define SizeForWriteBuffersOperation(nbuffers) \
+	(offsetof(WriteBuffersOperation, buffers) + sizeof(Buffer) * (nbuffers))
+
 #define SH_PREFIX refcount
 #define SH_ELEMENT_TYPE PrivateRefCountEntry
 #define SH_KEY_TYPE Buffer
@@ -654,6 +679,7 @@ static int	SyncOneBuffer(int buf_id, bool skip_recently_used,
 static void WaitIO(BufferDesc *buf);
 static void AbortBufferIO(Buffer buffer);
 static void shared_buffer_write_error_callback(void *arg);
+static void shared_buffers_write_error_callback(void *arg);
 static void local_buffer_write_error_callback(void *arg);
 static inline BufferDesc *BufferAlloc(SMgrRelation smgr,
 									  char relpersistence,
@@ -673,6 +699,12 @@ static void FlushUnlockedBuffer(BufferDesc *buf, SMgrRelation reln,
 								IOObject io_object, IOContext io_context);
 static void FlushBuffer(BufferDesc *buf, SMgrRelation reln,
 						IOObject io_object, IOContext io_context);
+static void WriteBuffers(WriteBuffersOperation *op);
+static void CompleteWriteBuffers(WriteBuffersOperation *op,
+								 WritebackContext *wb_context);
+static void ScheduleBufferTagsForWriteback(WritebackContext *wb_context,
+										   BufferTag tag, uint32 n,
+										   IOContext io_context);
 static void FindAndDropRelationBuffers(RelFileLocator rlocator,
 									   ForkNumber forkNum,
 									   BlockNumber nForkBlock,
@@ -2564,6 +2596,45 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	return true;
 }
 
+/*
+ * Limit the next write operation by the maximum I/O size and the pins available now.
+ * Always allow one buffer so the write can make progress.
+ */
+static uint32
+MaxWriteBuffers(void)
+{
+	uint32		available = GetAdditionalPinLimit();
+
+	return Max(1, Min((uint32) io_combine_limit, available));
+}
+
+/*
+ * Allocate an empty operation for consecutive blocks starting at first_block.
+ * Reduce the caller's limit to the number of buffers the operation can hold.
+ */
+static WriteBuffersOperation *
+InitForwardWriteBuffersOperation(RelFileLocator locator, ForkNumber forkno,
+								 BlockNumber first_block, IOContext io_context,
+								 uint32 *max_buffers)
+{
+	SMgrRelation reln = smgropen(locator, INVALID_PROC_NUMBER);
+	uint32		smgr_limit = smgrmaxcombine(reln, forkno, first_block);
+	uint32		limit = MaxWriteBuffers();
+	WriteBuffersOperation *op;
+
+	Assert(*max_buffers > 0);
+	limit = Min(limit, smgr_limit);
+	*max_buffers = Min(limit, *max_buffers);
+	op = palloc(SizeForWriteBuffersOperation(*max_buffers));
+	op->reln = reln;
+	op->forkno = forkno;
+	op->io_context = io_context;
+	op->max_lsn = InvalidXLogRecPtr;
+	op->n = 0;
+
+	return op;
+}
+
 static Buffer
 GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 {
@@ -3590,6 +3661,122 @@ TrackNewBufferPin(Buffer buf)
 #define ST_DEFINE
 #include "lib/sort_template.h"
 
+typedef enum CheckpointBufferResult
+{
+	CHECKPOINT_BUFFER_ADDED,
+	CHECKPOINT_BUFFER_SKIPPED,
+	CHECKPOINT_BUFFER_RETRY
+} CheckpointBufferResult;
+
+/*
+ * Try to append the next checkpoint buffer. A skipped candidate no longer
+ * needs writing. Reconsider a retry candidate in the next write operation.
+ */
+static CheckpointBufferResult
+AddBufferToCheckpointWriteOperation(WriteBuffersOperation *op,
+									const CkptSortItem *candidate, BlockNumber nextblk)
+{
+	const RelFileLocator *locator = &op->reln->smgr_rlocator.locator;
+	BufferDesc *bufHdr;
+	Buffer		bufnum;
+	uint64		buf_state;
+	StartBufferIOResult status;
+
+	Assert(candidate->buf_id != -1);
+	Assert(candidate->tsId == locator->spcOid);
+
+	/* Leave the first block of a different range for the next write operation */
+	if (candidate->dbId != locator->dbOid ||
+		candidate->relNumber != locator->relNumber ||
+		candidate->forkNum != op->forkno ||
+		candidate->blockNum != nextblk)
+		return CHECKPOINT_BUFFER_RETRY;
+
+	bufHdr = GetBufferDescriptor(candidate->buf_id);
+	bufnum = BufferDescriptorGetBuffer(bufHdr);
+
+	/*
+	 * We don't need to acquire the lock here, because we're only looking at a
+	 * few bits. It's possible that someone else writes the buffer and clears
+	 * the flag right after we check, but that doesn't matter since
+	 * StartBufferIO will then return false.
+	 *
+	 * If the buffer doesn't need checkpointing or flushing, no need to
+	 * include it in this or the next operation.
+	 *
+	 * It's okay for us to check if the buffer needs flushing (if it's dirty)
+	 * without holding the buffer content lock as long as we mark pages dirty
+	 * in access methods *before* logging changes with XLogInsert(): if
+	 * someone marks the buffer dirty just after our check we don't worry
+	 * because our checkpoint.redo points before log record for upcoming
+	 * changes and so we are not required to write such a dirty buffer.
+	 */
+	buf_state = pg_atomic_read_u64(&bufHdr->state);
+	if ((buf_state & (BM_CHECKPOINT_NEEDED | BM_VALID | BM_DIRTY)) !=
+		(BM_CHECKPOINT_NEEDED | BM_VALID | BM_DIRTY))
+		return CHECKPOINT_BUFFER_SKIPPED;
+
+	ReservePrivateRefCountEntry();
+	ResourceOwnerEnlarge(CurrentResourceOwner);
+	if (!PinBuffer(bufHdr, BUF_USAGE_KEEP, true))
+		return CHECKPOINT_BUFFER_SKIPPED;
+
+	/* The buffer may have been recycled before we pinned it */
+	if (!BufTagMatchesRelFileLocator(&bufHdr->tag, locator) ||
+		BufTagGetForkNum(&bufHdr->tag) != op->forkno ||
+		bufHdr->tag.blockNum != nextblk)
+	{
+		UnpinBuffer(bufHdr);
+		return CHECKPOINT_BUFFER_SKIPPED;
+	}
+
+	/*
+	 * If another backend flushed the buffer after we checked
+	 * BM_CHECKPOINT_NEEDED, StartBufferIO() will skip it if it is still
+	 * clean. If it was dirtied again before we acquire the content lock, we
+	 * will write it even though this checkpoint no longer needs to.
+	 *
+	 * Wait only for the content lock on the first buffer to avoid deadlock
+	 * with other writers. The buffer we fail to lock will start the next
+	 * write operation.
+	 */
+	if (op->n == 0)
+		BufferLockAcquire(bufnum, bufHdr, BUFFER_LOCK_SHARE_EXCLUSIVE);
+	else if (!BufferLockConditional(bufnum, bufHdr, BUFFER_LOCK_SHARE_EXCLUSIVE))
+	{
+		UnpinBuffer(bufHdr);
+		return CHECKPOINT_BUFFER_RETRY;
+	}
+
+	/*
+	 * If the buffer doesn't need I/O, it need not be part of this or the next
+	 * operation.
+	 */
+	status = StartBufferIO(bufnum, false, true, NULL);
+	if (status != BUFFER_IO_READY_FOR_IO)
+	{
+		Assert(status == BUFFER_IO_ALREADY_DONE);
+		UnlockReleaseBuffer(bufnum);
+		return CHECKPOINT_BUFFER_SKIPPED;
+	}
+
+	/*
+	 * Keep track of the max LSN of all the buffers in the operation so we
+	 * know how far we have to flush WAL. As in FlushBuffer(), only permanent
+	 * buffers require a WAL flush.
+	 */
+	if (pg_atomic_read_u64(&bufHdr->state) & BM_PERMANENT)
+	{
+		XLogRecPtr	lsn = BufferGetLSN(bufHdr);
+
+		if (lsn > op->max_lsn)
+			op->max_lsn = lsn;
+	}
+
+	op->buffers[op->n++] = bufnum;
+	return CHECKPOINT_BUFFER_ADDED;
+}
+
 /*
  * Write out all dirty buffers in the buffer pool.
  *
@@ -3606,8 +3793,6 @@ TrackNewBufferPin(Buffer buf)
 void
 CheckPointBuffers(int flags)
 {
-	uint64		buf_state;
-	int			buf_id;
 	int			num_to_scan;
 	int			num_spaces;
 	int			num_processed;
@@ -3645,10 +3830,11 @@ CheckPointBuffers(int flags)
 	 * certainly need to be written for the next checkpoint attempt, too.
 	 */
 	num_to_scan = 0;
-	for (buf_id = 0; buf_id < NBuffers; buf_id++)
+	for (int buf_id = 0; buf_id < NBuffers; buf_id++)
 	{
 		BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
 		uint64		set_bits = 0;
+		uint64		buf_state;
 
 		/*
 		 * Header spinlock is enough to examine BM_DIRTY, see comment in
@@ -3793,46 +3979,60 @@ CheckPointBuffers(int flags)
 	num_written = 0;
 	while (!binaryheap_empty(ts_heap))
 	{
-		BufferDesc *bufHdr = NULL;
 		CkptTsStatus *ts_stat = (CkptTsStatus *)
 			DatumGetPointer(binaryheap_first(ts_heap));
+		const CkptSortItem *first_item = &CkptBufferIds[ts_stat->index];
+		RelFileLocator locator = {
+			.spcOid = first_item->tsId,
+			.dbOid = first_item->dbId,
+			.relNumber = first_item->relNumber
+		};
+		uint32		max_buffers = ts_stat->num_to_scan - ts_stat->num_scanned;
+		WriteBuffersOperation *op;
+		int			processed = 0;
 
-		buf_id = CkptBufferIds[ts_stat->index].buf_id;
-		Assert(buf_id != -1);
+		op = InitForwardWriteBuffersOperation(locator, first_item->forkNum,
+											  first_item->blockNum, IOCONTEXT_NORMAL,
+											  &max_buffers);
 
-		bufHdr = GetBufferDescriptor(buf_id);
-
-		num_processed++;
-
-		/*
-		 * We don't need to acquire the lock here, because we're only looking
-		 * at a single bit. It's possible that someone else writes the buffer
-		 * and clears the flag right after we check, but that doesn't matter
-		 * since SyncOneBuffer will then do nothing.  However, there is a
-		 * further race condition: it's conceivable that between the time we
-		 * examine the bit here and the time SyncOneBuffer acquires the lock,
-		 * someone else not only wrote the buffer but replaced it with another
-		 * page and dirtied it.  In that improbable case, SyncOneBuffer will
-		 * write the buffer though we didn't need to.  It doesn't seem worth
-		 * guarding against this, though.
-		 */
-		if (pg_atomic_read_u64(&bufHdr->state) & BM_CHECKPOINT_NEEDED)
+		while (processed < max_buffers)
 		{
-			if (SyncOneBuffer(buf_id, false, &wb_context) & BUF_WRITTEN)
-			{
-				TRACE_POSTGRESQL_BUFFER_SYNC_WRITTEN(buf_id);
-				PendingCheckpointerStats.buffers_written++;
-				num_written++;
-			}
+			CheckpointBufferResult result;
+
+			result = AddBufferToCheckpointWriteOperation(op, &first_item[processed],
+														 first_item->blockNum + op->n);
+			if (result == CHECKPOINT_BUFFER_RETRY)
+				break;
+			processed++;
+			if (result == CHECKPOINT_BUFFER_SKIPPED)
+				break;
 		}
 
 		/*
 		 * Measure progress independent of actually having to flush the buffer
-		 * - otherwise writing become unbalanced.
+		 * - otherwise writing becomes unbalanced.
 		 */
-		ts_stat->progress += ts_stat->progress_slice;
-		ts_stat->num_scanned++;
-		ts_stat->index++;
+		num_processed += processed;
+		ts_stat->progress += ts_stat->progress_slice * processed;
+		ts_stat->num_scanned += processed;
+		ts_stat->index += processed;
+
+		/*
+		 * If we built up an IO, issue it. There's a chance we didn't find any
+		 * items referencing buffers that needed flushing this time, but we
+		 * still want to check if we should update the heap if we examined and
+		 * processed the items.
+		 */
+		if (op->n > 0)
+		{
+			WriteBuffers(op);
+			CompleteWriteBuffers(op, &wb_context);
+
+			TRACE_POSTGRESQL_BUFFERS_SYNC_WRITTEN(op->n);
+			PendingCheckpointerStats.buffers_written += op->n;
+			num_written += op->n;
+		}
+		pfree(op);
 
 		/* Have all the buffers from the tablespace been processed? */
 		if (ts_stat->num_scanned == ts_stat->num_to_scan)
@@ -3850,7 +4050,8 @@ CheckPointBuffers(int flags)
 		 *
 		 * (This will check for barrier events even if it doesn't sleep.)
 		 */
-		CheckpointWriteDelay(flags, (double) num_processed / num_to_scan);
+		CheckpointWriteDelay(flags, (double) num_processed / num_to_scan,
+							 processed);
 	}
 
 	/*
@@ -4579,7 +4780,7 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 										buf->tag.blockNum,
 										reln->smgr_rlocator.locator.spcOid,
 										reln->smgr_rlocator.locator.dbOid,
-										reln->smgr_rlocator.locator.relNumber);
+										reln->smgr_rlocator.locator.relNumber, 1U);
 
 	/*
 	 * As we hold at least a share-exclusive lock on the buffer, the LSN
@@ -4658,9 +4859,71 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 									   buf->tag.blockNum,
 									   reln->smgr_rlocator.locator.spcOid,
 									   reln->smgr_rlocator.locator.dbOid,
-									   reln->smgr_rlocator.locator.relNumber);
+									   reln->smgr_rlocator.locator.relNumber, 1U);
 
 	/* Pop the error context stack */
+	error_context_stack = errcallback.previous;
+}
+
+/*
+ * Write the buffers in a prepared operation as a vector.
+ */
+static void
+WriteBuffers(WriteBuffersOperation *op)
+{
+	BlockNumber first_block = GetBufferDescriptor(op->buffers[0] - 1)->tag.blockNum;
+	BlockNumber blknums[MAX_IO_COMBINE_LIMIT];
+	Block		blocks[MAX_IO_COMBINE_LIMIT];
+	instr_time	io_start;
+	ErrorContextCallback errcallback =
+	{
+		.callback = shared_buffers_write_error_callback,
+		.previous = error_context_stack,
+	};
+
+	errcallback.arg = op;
+	error_context_stack = &errcallback;
+
+	if (XLogRecPtrIsValid(op->max_lsn))
+		XLogFlush(op->max_lsn);
+
+	/* Should have been opened when initializing the operation */
+	Assert(op->reln);
+
+#ifdef USE_ASSERT_CHECKING
+	for (uint32 i = 0; i < op->n; i++)
+	{
+		BufferDesc *bufhdr = GetBufferDescriptor(op->buffers[i] - 1);
+
+		Assert(!(pg_atomic_read_u64(&bufhdr->state) & BM_PERMANENT) ||
+			   BufferGetLSN(bufhdr) <= op->max_lsn);
+		Assert(BufTagGetForkNum(&bufhdr->tag) == op->forkno);
+		Assert(bufhdr->tag.blockNum == first_block + i);
+	}
+#endif
+
+	TRACE_POSTGRESQL_BUFFER_FLUSH_START(op->forkno, first_block,
+										op->reln->smgr_rlocator.locator.spcOid,
+										op->reln->smgr_rlocator.locator.dbOid,
+										op->reln->smgr_rlocator.locator.relNumber,
+										op->n);
+
+	for (uint32 i = 0; i < op->n; i++)
+	{
+		blknums[i] = first_block + i;
+		blocks[i] = BufHdrGetBlock(GetBufferDescriptor(op->buffers[i] - 1));
+	}
+
+	PagesSetChecksum((Page *) blocks, blknums, op->n);
+
+	io_start = pgstat_prepare_io_time(track_io_timing);
+
+	smgrwritev(op->reln, op->forkno,
+			   first_block, (const void **) blocks, op->n, false);
+
+	pgstat_count_io_op_time(IOOBJECT_RELATION, op->io_context, IOOP_WRITE,
+							io_start, 1, op->n * BLCKSZ);
+
 	error_context_stack = errcallback.previous;
 }
 
@@ -4677,6 +4940,51 @@ FlushUnlockedBuffer(BufferDesc *buf, SMgrRelation reln,
 	BufferLockAcquire(buffer, buf, BUFFER_LOCK_SHARE_EXCLUSIVE);
 	FlushBuffer(buf, reln, io_object, io_context);
 	BufferLockUnlock(buffer, buf);
+}
+
+/*
+ * After the write operation completes, terminate I/O on each buffer, then
+ * unlock and unpin it.
+ * This assumes all the buffers were locked and pinned. wb_context will be
+ * modified.
+ */
+static void
+CompleteWriteBuffers(WriteBuffersOperation *op,
+					 WritebackContext *wb_context)
+{
+	BufferTag	tag;
+	ErrorContextCallback errcallback =
+	{
+		.callback = shared_buffer_write_error_callback,
+		.previous = error_context_stack,
+	};
+
+	error_context_stack = &errcallback;
+	pgBufferUsage.shared_blks_written += op->n;
+
+	/* Snapshot the tag before unpinning the buffer */
+	tag = GetBufferDescriptor(op->buffers[0] - 1)->tag;
+
+	for (uint32 i = 0; i < op->n; i++)
+	{
+		Buffer		buffer = op->buffers[i];
+
+		errcallback.arg = GetBufferDescriptor(buffer - 1);
+
+		/* Mark the buffer as clean and end the BM_IO_IN_PROGRESS state. */
+		TerminateBufferIO(GetBufferDescriptor(buffer - 1), true, 0, true, false);
+		UnlockReleaseBuffer(buffer);
+	}
+
+	TRACE_POSTGRESQL_BUFFER_FLUSH_DONE(op->forkno, tag.blockNum,
+									   op->reln->smgr_rlocator.locator.spcOid,
+									   op->reln->smgr_rlocator.locator.dbOid,
+									   op->reln->smgr_rlocator.locator.relNumber,
+									   op->n);
+
+	error_context_stack = errcallback.previous;
+
+	ScheduleBufferTagsForWriteback(wb_context, tag, op->n, op->io_context);
 }
 
 /*
@@ -7562,6 +7870,36 @@ shared_buffer_write_error_callback(void *arg)
 }
 
 /*
+ * Error context callback for errors occurring during a combined write of
+ * multiple shared buffers (see WriteBuffers()).
+ */
+static void
+shared_buffers_write_error_callback(void *arg)
+{
+	WriteBuffersOperation *op = (WriteBuffersOperation *) arg;
+	BufferDesc *first_bufhdr;
+	BlockNumber start;
+
+	if (op == NULL || op->n == 0)
+		return;
+
+	first_bufhdr = GetBufferDescriptor(op->buffers[0] - 1);
+	start = first_bufhdr->tag.blockNum;
+
+	/* Buffers are pinned, so we can read the tag without locking the spinlock */
+	if (op->n == 1)
+		errcontext("writing block %u of relation \"%s\"",
+				   start,
+				   relpathperm(BufTagGetRelFileLocator(&first_bufhdr->tag),
+							   BufTagGetForkNum(&first_bufhdr->tag)).str);
+	else
+		errcontext("writing blocks %u..%u of relation \"%s\"",
+				   start, start + op->n - 1,
+				   relpathperm(BufTagGetRelFileLocator(&first_bufhdr->tag),
+							   BufTagGetForkNum(&first_bufhdr->tag)).str);
+}
+
+/*
  * Error context callback for errors occurring during local buffer writes.
  */
 static void
@@ -7818,6 +8156,58 @@ ScheduleBufferTagForWriteback(WritebackContext *wb_context, IOContext io_context
 	 */
 	if (wb_context->nr_pending >= *wb_context->max_pending)
 		IssuePendingWritebacks(wb_context, io_context);
+}
+
+/*
+ * Add the blocks from a recently issued write operation to the list of pending
+ * writeback requests. Don't call while holding buffer locks. Copy the first
+ * buffer's tag before releasing any pins; the buffers need not still be
+ * pinned when this function is called.
+ */
+static void
+ScheduleBufferTagsForWriteback(WritebackContext *wb_context,
+							   BufferTag tag, uint32 n,
+							   IOContext io_context)
+{
+	/*
+	 * As pg_flush_data() doesn't do anything with fsync disabled, there's no
+	 * point in tracking in that case.
+	 */
+	if (io_direct_flags & IO_DIRECT_DATA ||
+		!enableFsync)
+		return;
+
+	/*
+	 * Drain the queue to make room if needed. We do this even if writeback
+	 * control is disabled because it may have been previously enabled.
+	 */
+	if (wb_context->nr_pending >= *wb_context->max_pending)
+		IssuePendingWritebacks(wb_context, io_context);
+
+	/* If writeback control is disabled, leave */
+	if (*wb_context->max_pending <= 0)
+		return;
+
+	/* It is okay if n is > max_pending because we flush as we go */
+	Assert(*wb_context->max_pending <= WRITEBACK_MAX_PENDING_FLUSHES);
+
+	/*
+	 * Add the buffers to the pending writeback array. They must be contiguous
+	 * and from the same relation.
+	 */
+	for (uint32 i = 0; i < n; i++)
+	{
+		PendingWriteback *pending;
+
+		pending = &wb_context->pending_writebacks[wb_context->nr_pending++];
+		pending->tag = tag;
+
+		tag.blockNum++;
+
+		/* Perform pending flushes if writeback limit exceeded */
+		if (wb_context->nr_pending >= *wb_context->max_pending)
+			IssuePendingWritebacks(wb_context, io_context);
+	}
 }
 
 #define ST_SORT sort_pending_writebacks
