@@ -200,7 +200,7 @@ FlushLocalBuffer(BufferDesc *bufHdr, SMgrRelation reln)
 		reln = smgropen(BufTagGetRelFileLocator(&bufHdr->tag),
 						MyProcNumber);
 
-	PageSetChecksum(localpage, bufHdr->tag.blockNum);
+	PagesSetChecksum(&localpage, &bufHdr->tag.blockNum, 1);
 
 	io_start = pgstat_prepare_io_time(track_io_timing);
 

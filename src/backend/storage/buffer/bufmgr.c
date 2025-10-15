@@ -4552,7 +4552,7 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 	XLogRecPtr	recptr;
 	ErrorContextCallback errcallback;
 	instr_time	io_start;
-	Block		bufBlock;
+	Page		page;
 
 	Assert(BufferLockHeldByMeInMode(buf, BUFFER_LOCK_EXCLUSIVE) ||
 		   BufferLockHeldByMeInMode(buf, BUFFER_LOCK_SHARE_EXCLUSIVE));
@@ -4613,17 +4613,17 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 	 * because we got the exclusive right to perform I/O by setting the
 	 * BM_IO_IN_PROGRESS bit.
 	 */
-	bufBlock = BufHdrGetBlock(buf);
+	page = BufHdrGetBlock(buf);
 
 	/* Update page checksum if desired. */
-	PageSetChecksum((Page) bufBlock, buf->tag.blockNum);
+	PagesSetChecksum(&page, &buf->tag.blockNum, 1);
 
 	io_start = pgstat_prepare_io_time(track_io_timing);
 
 	smgrwrite(reln,
 			  BufTagGetForkNum(&buf->tag),
 			  buf->tag.blockNum,
-			  bufBlock,
+			  page,
 			  false);
 
 	/*

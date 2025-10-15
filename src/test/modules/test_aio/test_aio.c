@@ -306,7 +306,7 @@ modify_rel_block(PG_FUNCTION_ARGS)
 	}
 	else
 	{
-		PageSetChecksum(page, blkno);
+		PagesSetChecksum(&page, &blkno, 1);
 	}
 
 	smgrwrite(RelationGetSmgr(rel),

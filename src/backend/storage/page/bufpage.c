@@ -1504,29 +1504,33 @@ PageIndexTupleOverwrite(Page page, OffsetNumber offnum,
 
 
 /*
- * Set checksum on a page.
+ * Set checksums on initialized pages when checksums are enabled.
  *
- * If the page is in shared buffers, it needs to be locked in at least
+ * Each page in shared buffers needs to be locked in at least
  * share-exclusive mode.
- *
- * If checksums are disabled, or if the page is not initialized, just
- * return. Otherwise compute and set the checksum.
  *
  * In the past this needed to be done on a copy of the page, due to the
  * possibility of e.g., hint bits being set concurrently. However, this is not
  * necessary anymore as hint bits won't be set while IO is going on.
  */
 void
-PageSetChecksum(Page page, BlockNumber blkno)
+PagesSetChecksum(Page *pages, const BlockNumber *blknos, uint32 length)
 {
 	HOLD_INTERRUPTS();
 	/* If we don't need a checksum, just return */
-	if (PageIsNew(page) || !DataChecksumsNeedWrite())
+	if (!DataChecksumsNeedWrite())
 	{
 		RESUME_INTERRUPTS();
 		return;
 	}
 
-	((PageHeader) page)->pd_checksum = pg_checksum_page(page, blkno);
+	for (uint32 i = 0; i < length; i++)
+	{
+		Page		page = pages[i];
+
+		if (PageIsNew(page))
+			continue;
+		((PageHeader) page)->pd_checksum = pg_checksum_page(page, blknos[i]);
+	}
 	RESUME_INTERRUPTS();
 }

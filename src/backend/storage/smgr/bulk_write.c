@@ -274,7 +274,7 @@ smgr_bulk_flush(BulkWriteState *bulkstate)
 		BlockNumber blkno = pending_writes[i].blkno;
 		Page		page = pending_writes[i].buf->data;
 
-		PageSetChecksum(page, blkno);
+		PagesSetChecksum(&page, &blkno, 1);
 
 		if (blkno >= bulkstate->relsize)
 		{
