@@ -821,13 +821,15 @@ nextval_internal(Oid relid, bool check_permissions)
 	START_CRIT_SECTION();
 
 	/*
-	 * We must mark the buffer dirty before doing XLogInsert(); see notes in
-	 * SyncOneBuffer().  However, we don't apply the desired changes just yet.
-	 * This looks like a violation of the buffer update protocol, but it is in
-	 * fact safe because we hold exclusive lock on the buffer.  Any other
-	 * process, including a checkpoint, that tries to examine the buffer
-	 * contents will block until we release the lock, and then will see the
-	 * final state that we install below.
+	 * Mark the buffer dirty before XLogInsert(). Otherwise, a checkpoint
+	 * could establish its redo point after the WAL record and still see the
+	 * buffer as clean. The checkpoint would skip the buffer, and recovery
+	 * would start too late to replay the change.
+	 *
+	 * We can defer the actual changes because we hold the exclusive content
+	 * lock. A checkpoint that sees the dirty bit must acquire the content
+	 * lock before writing the page, so it will see the final state we install
+	 * below.
 	 */
 	MarkBufferDirty(buf);
 

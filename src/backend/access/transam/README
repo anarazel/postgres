@@ -447,8 +447,10 @@ critical section.)
 
 3. Apply the required changes to the shared buffer(s).
 
-4. Mark the shared buffer(s) as dirty with MarkBufferDirty().  (This must
-happen before the WAL record is inserted; see notes in SyncOneBuffer().)
+4. Mark the shared buffer(s) as dirty with MarkBufferDirty() before inserting
+the WAL record. Otherwise, a checkpoint could establish its redo point after
+the record and still see the buffer as clean. The checkpoint would skip the
+buffer, and recovery would start too late to replay the change.
 Note that marking a buffer dirty with MarkBufferDirty() should only
 happen iff you write a WAL record; see Writing Hints below.
 
