@@ -692,7 +692,7 @@ static pg_always_inline void TrackBufferHit(IOObject io_object,
 											Relation rel, char persistence, SMgrRelation smgr,
 											ForkNumber forknum, BlockNumber blocknum);
 static uint32 InitCenteredWriteBuffersOperation(BufferDesc *required_bufhdr, IOContext io_context,
-												WriteBuffersOperation *batch,
+												uint32 max_pages, WriteBuffersOperation *batch,
 												BlockNumber *scan_start, BlockNumber *scan_end);
 static Buffer GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context);
 static void FlushUnlockedBuffer(BufferDesc *buf, SMgrRelation reln,
@@ -705,7 +705,7 @@ static BufferDesc *PrepareOrRejectEagerWriteBuffer(Buffer bufnum,
 												   XLogRecPtr *lsn);
 static void WriteBuffers(WriteBuffersOperation *op);
 static void GatherContiguousDirtyBuffers(BufferDesc *required_bufhdr,
-										 IOContext io_context,
+										 IOContext io_context, uint32 max_pages,
 										 WriteBuffersOperation *batch);
 static Buffer LookupBufferForTag(BufferTag *tag);
 static void CompleteWriteBuffers(WriteBuffersOperation *op,
@@ -2641,7 +2641,8 @@ WriteBufferAndNeighbors(Buffer bufnum, BufferDesc *buf_hdr, IOContext io_context
 	 * and the victim buffer's block's preceding and/or following blocks are
 	 * eligible for eager flushing, combine them into a batch.
 	 */
-	GatherContiguousDirtyBuffers(buf_hdr, io_context, batch);
+	GatherContiguousDirtyBuffers(buf_hdr, io_context,
+								 MAX_IO_COMBINE_LIMIT, batch);
 	WriteBuffers(batch);
 	CompleteWriteBuffers(batch, wb_context);
 }
@@ -4071,13 +4072,18 @@ BgwriterWriteBuffers(int lru_maxpages, WritebackContext *wb_context,
 	int			reusable = *reusable_buffers;
 
 	*maxwritten_clean = false;
+	if (lru_maxpages <= 0)
+		return 0;
 
 	/* Execute the LRU scan */
 	while (to_scan > 0 && reusable < upcoming_alloc_est)
 	{
 		uint64		buf_state;
+		StartBufferIOResult status;
 		BufferDesc *bufHdr;
-		BufferTag	tag;
+		Buffer		bufnum;
+
+		DECLARE_WRITE_BUFFERS_OPERATION(batch, MAX_IO_COMBINE_LIMIT);
 
 		/* Reserve space for the pin before taking the header lock. */
 		ReservePrivateRefCountEntry();
@@ -4104,15 +4110,30 @@ BgwriterWriteBuffers(int lru_maxpages, WritebackContext *wb_context,
 		/* Pin the selected buffer and release the header lock. */
 		PinBuffer_Locked(bufHdr);
 
-		FlushUnlockedBuffer(bufHdr, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
+		bufnum = BufferDescriptorGetBuffer(bufHdr);
+		BufferLockAcquire(bufnum, bufHdr, BUFFER_LOCK_SHARE_EXCLUSIVE);
 
-		/* Snapshot the tag before unpinning */
-		tag = bufHdr->tag;
-		UnpinBuffer(bufHdr);
+		if ((status = StartBufferIO(bufnum, false, true, NULL)) !=
+			BUFFER_IO_READY_FOR_IO)
+		{
+			Assert(status == BUFFER_IO_ALREADY_DONE);
+			UnlockReleaseBuffer(bufnum);
+			goto next_buffer;
+		}
 
-		ScheduleBufferTagForWriteback(wb_context, IOCONTEXT_NORMAL, &tag);
-
-		num_written++;
+		/*
+		 * We may opportunistically clean other buffers as part of this batch,
+		 * but we only count the single buffer under the clock hand as
+		 * reusable (above). The others are counted when the clock hand
+		 * reaches them on a later iteration or pass; counting them here as
+		 * well would overestimate the number of reusable buffers (and could
+		 * even count buffers behind the clock hand that we won't hand out).
+		 */
+		GatherContiguousDirtyBuffers(bufHdr, IOCONTEXT_NORMAL,
+									 lru_maxpages - num_written, batch);
+		WriteBuffers(batch);
+		CompleteWriteBuffers(batch, wb_context);
+		num_written += batch->n;
 
 next_buffer:
 		to_scan--;
@@ -4862,7 +4883,7 @@ LookupBufferForTag(BufferTag *tag)
  */
 static uint32
 InitCenteredWriteBuffersOperation(BufferDesc *required_bufhdr, IOContext io_context,
-								  WriteBuffersOperation *batch,
+								  uint32 max_pages, WriteBuffersOperation *batch,
 								  BlockNumber *scan_start, BlockNumber *scan_end)
 {
 	uint32		batch_limit;
@@ -4884,6 +4905,7 @@ InitCenteredWriteBuffersOperation(BufferDesc *required_bufhdr, IOContext io_cont
 	batch->n = 0;
 
 	batch_limit = MaxWriteBuffers(true);
+	batch_limit = Min(batch_limit, max_pages);
 
 	/* If we can only write out the required buffer, do that */
 	if (batch_limit <= 1)
@@ -5030,7 +5052,7 @@ reject_buffer:
  */
 static void
 GatherContiguousDirtyBuffers(BufferDesc *required_bufhdr,
-							 IOContext io_context,
+							 IOContext io_context, uint32 max_pages,
 							 WriteBuffersOperation *batch)
 {
 	BufferDesc *left_bufhdrs[MAX_IO_COMBINE_LIMIT];
@@ -5047,7 +5069,7 @@ GatherContiguousDirtyBuffers(BufferDesc *required_bufhdr,
 	Assert(BufferIsLockedByMe(BufferDescriptorGetBuffer(required_bufhdr)));
 
 	batch_limit = InitCenteredWriteBuffersOperation(required_bufhdr, io_context,
-													batch,
+													max_pages, batch,
 													&scan_start, &scan_end);
 	if (batch_limit <= 1)
 		return;
@@ -8422,45 +8444,6 @@ WritebackContextInit(WritebackContext *context, int *max_pending)
 }
 
 /*
- * Add buffer to list of pending writeback requests.
- */
-void
-ScheduleBufferTagForWriteback(WritebackContext *wb_context, IOContext io_context,
-							  BufferTag *tag)
-{
-	PendingWriteback *pending;
-
-	/*
-	 * As pg_flush_data() doesn't do anything with fsync disabled, there's no
-	 * point in tracking in that case.
-	 */
-	if (io_direct_flags & IO_DIRECT_DATA ||
-		!enableFsync)
-		return;
-
-	/*
-	 * Add buffer to the pending writeback array, unless writeback control is
-	 * disabled.
-	 */
-	if (*wb_context->max_pending > 0)
-	{
-		Assert(*wb_context->max_pending <= WRITEBACK_MAX_PENDING_FLUSHES);
-
-		pending = &wb_context->pending_writebacks[wb_context->nr_pending++];
-
-		pending->tag = *tag;
-	}
-
-	/*
-	 * Perform pending flushes if the writeback limit is exceeded. This
-	 * includes the case where previously an item has been added, but control
-	 * is now disabled.
-	 */
-	if (wb_context->nr_pending >= *wb_context->max_pending)
-		IssuePendingWritebacks(wb_context, io_context);
-}
-
-/*
  * Add the blocks from a recently issued write operation to the list of pending
  * writeback requests. Don't call while holding buffer locks. Copy the first
  * buffer's tag before releasing any pins; the buffers need not still be
@@ -8521,7 +8504,7 @@ ScheduleBufferTagsForWriteback(WritebackContext *wb_context,
 
 /*
  * Issue all pending writeback requests, previously scheduled with
- * ScheduleBufferTagForWriteback, to the OS.
+ * ScheduleBufferTagsForWriteback, to the OS.
  *
  * Because this is only used to improve the OSs IO scheduling we try to never
  * error out - it's just a hint.
