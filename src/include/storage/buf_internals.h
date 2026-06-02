@@ -437,6 +437,16 @@ BufferDescriptorGetBuffer(const BufferDesc *bdesc)
 	return (Buffer) (bdesc->buf_id + 1);
 }
 
+/* These accessors only work on shared buffers */
+static inline Block
+BufHdrGetBlock(const BufferDesc *bufHdr)
+{
+	Assert(bufHdr->buf_id >= 0);
+	return BufferBlocks + (Size) bufHdr->buf_id * BLCKSZ;
+}
+
+#define BufferGetLSN(bufHdr)	(PageGetLSN(BufHdrGetBlock(bufHdr)))
+
 static inline ConditionVariable *
 BufferDescriptorGetIOCV(const BufferDesc *bdesc)
 {
@@ -589,7 +599,7 @@ extern IOContext IOContextForStrategy(BufferAccessStrategy strategy);
 extern BufferDesc *StrategyGetBuffer(BufferAccessStrategy strategy,
 									 uint64 *buf_state, bool *from_ring);
 extern bool StrategyRejectBuffer(BufferAccessStrategy strategy,
-								 BufferDesc *buf, bool from_ring);
+								 BufferDesc *buf, uint64 buf_state);
 
 extern int	StrategySyncStart(uint32 *complete_passes, uint32 *num_buf_alloc);
 extern void StrategyNotifyBgWriter(int bgwprocno);
