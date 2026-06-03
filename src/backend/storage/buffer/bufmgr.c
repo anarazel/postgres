@@ -4052,6 +4052,90 @@ CheckPointBuffers(int flags)
 }
 
 /*
+ * Clean dirty reusable buffers.
+ *
+ * This is the bgwriter's LRU cleaning scan. It works forward from
+ * next_to_clean and stops after scanning num_to_scan buffers, finding enough
+ * reusable buffers, or hitting lru_maxpages. BgBufferSync() is long and
+ * complicated, so this helps simplify it. It also allows us to directly test
+ * background writer write combining logic.
+ */
+static int
+BgwriterWriteBuffers(int lru_maxpages, WritebackContext *wb_context,
+					 int *next_to_clean, uint32 *next_passes,
+					 int *num_to_scan, int *reusable_buffers,
+					 int upcoming_alloc_est, bool *maxwritten_clean)
+{
+	int			num_written = 0;
+	int			to_scan = *num_to_scan;
+	int			reusable = *reusable_buffers;
+
+	*maxwritten_clean = false;
+
+	/* Execute the LRU scan */
+	while (to_scan > 0 && reusable < upcoming_alloc_est)
+	{
+		uint64		buf_state;
+		BufferDesc *bufHdr;
+		BufferTag	tag;
+
+		/* Reserve space for the pin before taking the header lock. */
+		ReservePrivateRefCountEntry();
+		ResourceOwnerEnlarge(CurrentResourceOwner);
+
+		bufHdr = GetBufferDescriptor(*next_to_clean);
+
+		buf_state = LockBufHdr(bufHdr);
+		if (BUF_STATE_GET_REFCOUNT(buf_state) != 0 ||
+			BUF_STATE_GET_USAGECOUNT(buf_state) != 0)
+		{
+			UnlockBufHdr(bufHdr);
+			goto next_buffer;
+		}
+
+		reusable++;
+
+		if (!(buf_state & BM_VALID) || !(buf_state & BM_DIRTY))
+		{
+			UnlockBufHdr(bufHdr);
+			goto next_buffer;
+		}
+
+		/* Pin the selected buffer and release the header lock. */
+		PinBuffer_Locked(bufHdr);
+
+		FlushUnlockedBuffer(bufHdr, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
+
+		/* Snapshot the tag before unpinning */
+		tag = bufHdr->tag;
+		UnpinBuffer(bufHdr);
+
+		ScheduleBufferTagForWriteback(wb_context, IOCONTEXT_NORMAL, &tag);
+
+		num_written++;
+
+next_buffer:
+		to_scan--;
+		if (++(*next_to_clean) >= NBuffers)
+		{
+			*next_to_clean = 0;
+			(*next_passes)++;
+		}
+
+		if (num_written >= lru_maxpages)
+		{
+			*maxwritten_clean = true;
+			break;
+		}
+	}
+
+	*num_to_scan = to_scan;
+	*reusable_buffers = reusable;
+
+	return num_written;
+}
+
+/*
  * BgBufferSync -- Write out some dirty buffers in the pool.
  *
  * This is called periodically by the background writer process.
@@ -4101,6 +4185,7 @@ BgBufferSync(WritebackContext *wb_context)
 	int			num_to_scan;
 	int			num_written;
 	int			reusable_buffers;
+	bool		maxwritten_clean;
 
 	/* Variables for final smoothed_density update */
 	long		new_strategy_delta;
@@ -4282,62 +4367,13 @@ BgBufferSync(WritebackContext *wb_context)
 	num_written = 0;
 	reusable_buffers = reusable_buffers_est;
 
-	/* Execute the LRU scan */
-	while (num_to_scan > 0 && reusable_buffers < upcoming_alloc_est)
-	{
-		uint64		buf_state;
-		BufferDesc *bufHdr;
-		BufferTag	tag;
+	num_written = BgwriterWriteBuffers(bgwriter_lru_maxpages, wb_context,
+									   &next_to_clean, &next_passes,
+									   &num_to_scan, &reusable_buffers,
+									   upcoming_alloc_est, &maxwritten_clean);
 
-		/* Reserve space for the pin before taking the header lock. */
-		ReservePrivateRefCountEntry();
-		ResourceOwnerEnlarge(CurrentResourceOwner);
-
-		bufHdr = GetBufferDescriptor(next_to_clean);
-
-		buf_state = LockBufHdr(bufHdr);
-		if (BUF_STATE_GET_REFCOUNT(buf_state) != 0 ||
-			BUF_STATE_GET_USAGECOUNT(buf_state) != 0)
-		{
-			UnlockBufHdr(bufHdr);
-			goto next_buffer;
-		}
-
-		reusable_buffers++;
-
-		if (!(buf_state & BM_VALID) || !(buf_state & BM_DIRTY))
-		{
-			UnlockBufHdr(bufHdr);
-			goto next_buffer;
-		}
-
-		/* Pin the selected buffer and release the header lock. */
-		PinBuffer_Locked(bufHdr);
-
-		FlushUnlockedBuffer(bufHdr, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
-
-		/* Snapshot the tag before unpinning */
-		tag = bufHdr->tag;
-		UnpinBuffer(bufHdr);
-
-		ScheduleBufferTagForWriteback(wb_context, IOCONTEXT_NORMAL, &tag);
-
-		num_written++;
-
-next_buffer:
-		num_to_scan--;
-		if (++next_to_clean >= NBuffers)
-		{
-			next_to_clean = 0;
-			next_passes++;
-		}
-
-		if (num_written >= bgwriter_lru_maxpages)
-		{
-			PendingBgWriterStats.maxwritten_clean++;
-			break;
-		}
-	}
+	if (maxwritten_clean)
+		PendingBgWriterStats.maxwritten_clean++;
 
 	PendingBgWriterStats.buf_written_clean += num_written;
 
