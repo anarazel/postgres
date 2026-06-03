@@ -41,7 +41,11 @@ CREATE FUNCTION flush_rel_buffers(rel regclass)
 RETURNS pg_catalog.void STRICT
 AS 'MODULE_PATHNAME' LANGUAGE C;
 
-CREATE FUNCTION flush_then_dirty_blocks(rel regclass, blocks int4[])
+CREATE FUNCTION flush_then_dirty_blocks(rel regclass, blocks int4[], clear_usage_count boolean DEFAULT false)
+RETURNS pg_catalog.void STRICT
+AS 'MODULE_PATHNAME' LANGUAGE C;
+
+CREATE FUNCTION eager_clean_rel_block(rel regclass, blockno int4)
 RETURNS pg_catalog.void STRICT
 AS 'MODULE_PATHNAME' LANGUAGE C;
 
