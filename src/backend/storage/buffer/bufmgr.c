@@ -4061,7 +4061,7 @@ CheckPointBuffers(int flags)
  * complicated, so this helps simplify it. It also allows us to directly test
  * background writer write combining logic.
  */
-static int
+int
 BgwriterWriteBuffers(int lru_maxpages, WritebackContext *wb_context,
 					 int *next_to_clean, uint32 *next_passes,
 					 int *num_to_scan, int *reusable_buffers,

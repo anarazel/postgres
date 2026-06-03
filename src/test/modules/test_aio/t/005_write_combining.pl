@@ -35,6 +35,7 @@ test_regular_backend_combines_writes($node, $block_size);
 test_eager_clean_combines_writes($node, $block_size);
 test_copy_from_combines_writes($node, $block_size);
 test_vacuum_combines_writes($node, $block_size);
+test_bgwriter_combines_writes($node, $block_size);
 
 $node->stop();
 
@@ -181,6 +182,14 @@ sub dirty_reusable_blocks
 
 	$psql->query_safe(
 		"SELECT flush_then_dirty_blocks('$table', ARRAY[$blocks], true)");
+}
+
+sub run_bgwriter_cleaner
+{
+	my $psql = shift;
+
+	$psql->query_safe('SELECT run_bgwriter_cleaner(1000)');
+	$psql->query_safe('SELECT pg_stat_force_next_flush()');
 }
 
 sub allocate_until_blocks_clean
@@ -442,4 +451,108 @@ sub test_vacuum_combines_writes
 
 	assert_combined_writes($node, 'vacuum', 'client backend', 'vacuum',
 		$block_size);
+}
+
+sub assert_writes_saved
+{
+	local $Test::Builder::Level = $Test::Builder::Level + 1;
+
+	my ($node, $label, $backend_type, $context, $block_size, $min_pages, $min_saved) = @_;
+	my ($writes, $write_bytes) = io_stat_writes($node, $backend_type, $context);
+	my $pages = $write_bytes / $block_size;
+
+	cmp_ok($pages, '>=', $min_pages, "$label wrote at least $min_pages pages");
+	cmp_ok($pages - $writes, '>=', $min_saved,
+		"$label saved at least $min_saved writes by combining");
+}
+
+sub test_bgwriter_combines_writes
+{
+	my ($node, $block_size) = @_;
+	my $psql = $node->background_psql('postgres', on_error_stop => 0);
+
+	# We create a relation and then flush all of its data. We can then mark
+	# buffers dirty for bgwriter without requiring WAL flush which would prevent
+	# opportunistic write combining.
+	$node->safe_psql(
+		'postgres', qq(
+	CREATE TABLE wc_bgwriter (id int, payload text);
+	INSERT INTO wc_bgwriter SELECT g, repeat('y', 200) FROM generate_series(1, 1000) AS g;
+	SELECT flush_rel_buffers('wc_bgwriter'::regclass);
+	));
+	# Flush setup's dirty buffers to reduce unrelated writes during the test
+	$node->safe_psql('postgres', 'CHECKPOINT');
+
+	####
+	# Test one big combined write
+	####
+
+	# Mark blocks 0-5 dirty
+	dirty_reusable_blocks($psql, 'wc_bgwriter', '0,1,2,3,4,5');
+	assert_blocks_dirty($node, 'wc_bgwriter', '0,1,2,3,4,5', 't',
+		'contiguous buffers are dirty before bgwriter cleaner');
+
+	flush_and_reset_io_stats($node, $psql);
+	run_bgwriter_cleaner($psql);
+	# Writing six pages in one batch saves five writes. The scan can also
+	# write unrelated pages, but a single-page write increases both the page
+	# count and the write count by one, leaving the savings unchanged.
+	assert_writes_saved($node, 'contiguous bgwriter cleaner', 'client backend',
+		'normal', $block_size, 6, 5);
+	# None of those blocks should still be dirty
+	assert_any_blocks_dirty($node, 'wc_bgwriter', '0,1,2,3,4,5', 'f',
+		'bgwriter cleaner wrote contiguous dirty buffers');
+
+	####
+	# Test multiple single block writes when interspersed blocks are not in
+	# shared buffers.
+	####
+
+	# Evict every other block and mark the other blocks dirty
+	$psql->query_safe(
+		"SELECT invalidate_rel_blocks('wc_bgwriter', ARRAY[1,3,5])");
+	dirty_reusable_blocks($psql, 'wc_bgwriter', '0,2,4');
+	flush_and_reset_io_stats($node, $psql);
+
+	run_bgwriter_cleaner($psql);
+	# The three nonadjacent pages require at least three writes
+	assert_writes_at_least($node, 'nonresident gaps bgwriter cleaner', 'client backend',
+		'normal', 3,
+		3 * $block_size);
+	# And none of them should be dirty anymore
+	assert_any_blocks_dirty($node, 'wc_bgwriter', '0,2,4', 'f',
+		'bgwriter cleaner wrote dirty buffers separated by nonresident gaps');
+
+	####
+	# Test two combined writes split around a pinned buffer. This covers all
+	# code eagerly flushing non-pinned buffers, not just bgwriter.
+	####
+
+	# Make sure first six blocks are all read in and marked dirty
+	dirty_reusable_blocks($psql, 'wc_bgwriter', '0,1,2,3,4,5');
+	flush_and_reset_io_stats($node, $psql);
+
+	# Do this in a transaction so that we can hold the buffer pin across
+	# multiple SQL statements by transferring ownership to the top transaction
+	# resource owner.
+	$psql->query_safe("BEGIN");
+	# Pin a block in the middle of the blocks
+	my $pinned_buf = $psql->query_safe(
+		"SELECT pin_rel_block('wc_bgwriter', 3)");
+
+	run_bgwriter_cleaner($psql);
+	# All the blocks should be in clean buffers except block 3 which was pinned
+	# and should still be marked dirty.
+	assert_any_blocks_dirty($node, 'wc_bgwriter', '0,1,2,4,5', 'f',
+		'bgwriter cleaner wrote buffers around pinned gap');
+	assert_blocks_dirty($node, 'wc_bgwriter', '3', 't',
+		'bgwriter cleaner skipped pinned buffer');
+	$psql->query_safe("SELECT release_buffer($pinned_buf)");
+	$psql->query_safe("COMMIT");
+	$psql->query_safe('SELECT pg_stat_force_next_flush()');
+	# Writing blocks 0-2 and 4-5 in two batches saves three writes
+	assert_writes_saved($node, 'pinned gap bgwriter cleaner', 'client backend',
+		'normal', $block_size, 5, 3);
+
+	$psql->quit();
 }
