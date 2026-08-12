@@ -606,6 +606,11 @@ extern Buffer GetBufferFromRing(BufferAccessStrategy strategy, uint64 *victim_st
 extern void SetCurrentRingBuffer(BufferAccessStrategy strategy, Buffer bufnum);
 extern Buffer GetBufferFromClocksweep(uint64 *victim_state);
 
+extern Buffer StrategyNextBuffer(BufferAccessStrategy strategy,
+								 int *cursor);
+extern int	StrategyGetCurrentIndex(BufferAccessStrategy strategy);
+extern bool StrategySupportsEagerFlush(BufferAccessStrategy strategy);
+
 extern int	StrategySyncStart(uint32 *complete_passes, uint32 *num_buf_alloc);
 extern void StrategyNotifyBgWriter(int bgwprocno);
 

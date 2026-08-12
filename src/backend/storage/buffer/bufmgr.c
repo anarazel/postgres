@@ -691,6 +691,10 @@ static pg_always_inline void TrackBufferHit(IOObject io_object,
 											IOContext io_context,
 											Relation rel, char persistence, SMgrRelation smgr,
 											ForkNumber forknum, BlockNumber blocknum);
+static uint32 MaxWriteBuffers(BufferAccessStrategy strategy, bool required_buffer_pinned);
+static WriteBuffersOperation *InitForwardWriteBuffersOperation(RelFileLocator locator,
+															   ForkNumber forkno, BlockNumber first_block,
+															   IOContext io_context, uint32 *max_buffers);
 static uint32 InitCenteredWriteBuffersOperation(BufferDesc *required_bufhdr, IOContext io_context,
 												uint32 max_pages, WriteBuffersOperation *batch,
 												BlockNumber *scan_start, BlockNumber *scan_end);
@@ -704,6 +708,11 @@ static BufferDesc *PrepareOrRejectEagerWriteBuffer(Buffer bufnum,
 												   bool allow_pending_wal,
 												   XLogRecPtr *lsn);
 static void WriteBuffers(WriteBuffersOperation *op);
+static void ExtendWriteBuffersOperationFromRing(BufferAccessStrategy strategy, int start_slot,
+												uint32 batch_limit,
+												bool allow_pending_wal,
+												WriteBuffersOperation *batch,
+												int *sweep_cursor);
 static void GatherContiguousDirtyBuffers(BufferDesc *required_bufhdr,
 										 IOContext io_context, uint32 max_pages,
 										 WriteBuffersOperation *batch);
@@ -2605,6 +2614,130 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 }
 
 /*
+ * Given a target strategy buffer, clean it and any of the other dirty buffers
+ * in the strategy ring meeting our criteria for eager flushing. The initial
+ * victim buffer must be pinned and locked. It is returned pinned.
+ */
+static void
+WriteBufferAndRing(BufferAccessStrategy strategy, Buffer bufnum,
+				   BufferDesc *buf_hdr, IOContext io_context)
+{
+	StartBufferIOResult status;
+	bool		allow_pending_wal;
+	BufferDesc *next_bufhdr = buf_hdr;
+	Buffer		next_bufnum = bufnum;
+	const int	start_slot = StrategyGetCurrentIndex(strategy);
+	int			cursor = start_slot;
+
+	/* Start IO on the first buffer */
+	if ((status = StartBufferIO(bufnum, false, true, NULL)) !=
+		BUFFER_IO_READY_FOR_IO)
+	{
+		Assert(status == BUFFER_IO_ALREADY_DONE);
+
+		/*
+		 * Don't eagerly flush anything if the target buffer is already clean.
+		 * Leave the buffer pinned for the caller.
+		 */
+		BufferLockUnlock(bufnum, buf_hdr);
+		return;
+	}
+
+	/*
+	 * If the victim buffer needs its WAL flushed, adding neighbors with
+	 * pending WAL may raise the target LSN but requires no additional
+	 * XLogFlush() calls. Later batches contain no buffer we are required to
+	 * write, so they shouldn't force a WAL flush.
+	 */
+	allow_pending_wal = (pg_atomic_read_u64(&buf_hdr->state) & BM_PERMANENT) &&
+		XLogNeedsFlush(BufferGetLSN(buf_hdr));
+
+	/*
+	 * We pin the victim again so it stays ours even after the batch is
+	 * released. The victim buffer was pinned once by the caller and
+	 * CompleteWriteBuffers() will release a pin, so to return a pinned buffer
+	 * back to the original caller requesting a clean buffer, we take a second
+	 * pin now. Any other members of the batch will be pinned while building
+	 * the batch.
+	 */
+	IncrBufferRefCount(bufnum);
+
+	/*
+	 * Flush the victim buffer and then loop around strategy ring one time
+	 * eagerly flushing all of the eligible buffers.
+	 */
+	for (;;)
+	{
+		XLogRecPtr	next_buf_lsn;	/* unused */
+
+		if (next_bufhdr)
+		{
+			WriteBuffersOperation *op;
+			uint32		limit = MaxWriteBuffers(strategy, true);
+
+			/*
+			 * After finding an eligible buffer, if we are allowed more pins
+			 * and there are more blocks in the relation, identify any of the
+			 * buffers following it which are also eligible and combine them
+			 * into a batch.
+			 *
+			 * The cursor stays on the last slot added to the batch. If the
+			 * next buffer is rejected, the outer loop can still consider it
+			 * as the start of a new batch.
+			 */
+			Assert(BufferIsLockedByMe(BufferDescriptorGetBuffer(next_bufhdr)));
+			op = InitForwardWriteBuffersOperation(BufTagGetRelFileLocator(&next_bufhdr->tag),
+												  BufTagGetForkNum(&next_bufhdr->tag),
+												  next_bufhdr->tag.blockNum, io_context, &limit);
+			if (pg_atomic_read_u64(&next_bufhdr->state) & BM_PERMANENT)
+				op->max_lsn = BufferGetLSN(next_bufhdr);
+			op->buffers[op->n++] = BufferDescriptorGetBuffer(next_bufhdr);
+			if (limit > 1)
+				ExtendWriteBuffersOperationFromRing(strategy, start_slot,
+													limit, allow_pending_wal,
+													op, &cursor);
+			WriteBuffers(op);
+			/* Pins and locks released inside CompleteWriteBuffers */
+			CompleteWriteBuffers(op, &BackendWritebackContext);
+			pfree(op);
+
+			/* Only the victim's batch may take on pending WAL */
+			allow_pending_wal = false;
+		}
+
+		/*
+		 * It's important that we keep our own cursor and do not advance the
+		 * current buffer in the strategy ring when flushing. We do not want
+		 * to change the next buffer reused.
+		 */
+		next_bufnum = StrategyNextBuffer(strategy, &cursor);
+
+		/* Completed one sweep of the strategy ring */
+		if (cursor == start_slot)
+			break;
+
+		/*
+		 * For strategies currently supporting eager flush (BAS_BULKWRITE,
+		 * eventually BAS_VACUUM), once you hit an InvalidBuffer, the
+		 * remaining buffers in the ring will be invalid. If BAS_BULKREAD is
+		 * someday supported, this logic will have to change.
+		 */
+		if (!BufferIsValid(next_bufnum))
+			break;
+
+		/*
+		 * If the buffer is eligible for eager flushing, it will be the start
+		 * of a new batch. Otherwise, we'll keep looking until we complete one
+		 * full sweep around the ring.
+		 */
+		next_bufhdr = PrepareOrRejectEagerWriteBuffer(next_bufnum,
+													  NULL,
+													  allow_pending_wal,
+													  &next_buf_lsn);
+	}
+}
+
+/*
  * Given a target victim buffer, clean it and look for additional adjacent
  * blocks that are already in shared buffers and dirty to eagerly flush along
  * with it in a single write. The victim buffer must be already pinned and
@@ -2632,7 +2765,8 @@ WriteBufferAndNeighbors(Buffer bufnum, BufferDesc *buf_hdr, IOContext io_context
 	}
 
 	/*
-	 * Pin victim again so it stays ours even after batch released.
+	 * Pin victim again so it stays ours even after batch released. See
+	 * WriteBufferAndRing() for more details.
 	 */
 	IncrBufferRefCount(bufnum);
 
@@ -2652,13 +2786,20 @@ WriteBufferAndNeighbors(Buffer bufnum, BufferDesc *buf_hdr, IOContext io_context
  * Always allow one buffer so the write can make progress.
  */
 static uint32
-MaxWriteBuffers(bool required_buffer_pinned)
+MaxWriteBuffers(BufferAccessStrategy strategy, bool required_buffer_pinned)
 {
 	uint32		available = GetAdditionalPinLimit();
 
 	/* An eager write already holds a pin on the required buffer */
 	if (required_buffer_pinned)
 		available++;
+
+	if (strategy)
+	{
+		uint32		strategy_limit = GetAccessStrategyPinLimit(strategy);
+
+		available = Min(available, strategy_limit);
+	}
 
 	return Max(1, Min((uint32) io_combine_limit, available));
 }
@@ -2674,12 +2815,10 @@ InitForwardWriteBuffersOperation(RelFileLocator locator, ForkNumber forkno,
 {
 	SMgrRelation reln = smgropen(locator, INVALID_PROC_NUMBER);
 	uint32		smgr_limit = smgrmaxcombine(reln, forkno, first_block);
-	uint32		limit = MaxWriteBuffers(false);
 	WriteBuffersOperation *op;
 
 	Assert(*max_buffers > 0);
-	limit = Min(limit, smgr_limit);
-	*max_buffers = Min(limit, *max_buffers);
+	*max_buffers = Min(smgr_limit, *max_buffers);
 	op = palloc(SizeForWriteBuffersOperation(*max_buffers));
 	op->reln = reln;
 	op->forkno = forkno;
@@ -2719,7 +2858,10 @@ again:
 			goto again;
 		}
 
-		WriteBufferAndNeighbors(bufnum, buf_hdr, io_context, &BackendWritebackContext);
+		if (from_ring && StrategySupportsEagerFlush(strategy))
+			WriteBufferAndRing(strategy, bufnum, buf_hdr, io_context);
+		else
+			WriteBufferAndNeighbors(bufnum, buf_hdr, io_context, &BackendWritebackContext);
 	}
 
 	/* Another backend may have pinned or dirtied the buffer meanwhile */
@@ -3966,10 +4108,12 @@ CheckPointBuffers(int flags)
 			.dbOid = first_item->dbId,
 			.relNumber = first_item->relNumber
 		};
-		uint32		max_buffers = ts_stat->num_to_scan - ts_stat->num_scanned;
+		uint32		remaining = ts_stat->num_to_scan - ts_stat->num_scanned;
+		uint32		max_buffers = MaxWriteBuffers(NULL, false);
 		WriteBuffersOperation *op;
 		int			processed = 0;
 
+		max_buffers = Min(max_buffers, remaining);
 		op = InitForwardWriteBuffersOperation(locator, first_item->forkNum,
 											  first_item->blockNum, IOCONTEXT_NORMAL,
 											  &max_buffers);
@@ -4904,7 +5048,7 @@ InitCenteredWriteBuffersOperation(BufferDesc *required_bufhdr, IOContext io_cont
 
 	batch->n = 0;
 
-	batch_limit = MaxWriteBuffers(true);
+	batch_limit = MaxWriteBuffers(NULL, true);
 	batch_limit = Min(batch_limit, max_pages);
 
 	/* If we can only write out the required buffer, do that */
@@ -5043,6 +5187,116 @@ reject_buffer_unpin:
 
 reject_buffer:
 	return NULL;
+}
+
+/*
+ * Given a starting buffer descriptor from a strategy ring that supports eager
+ * flushing, find additional buffers from the ring that can be combined into a
+ * single write batch with the starting buffer.
+ *
+ * This function will pin and content lock all of the buffers that it
+ * assembles for the IO batch. The caller is responsible for issuing the IO.
+ *
+ * Look ahead from *sweep_cursor, stopping before we revisit start_slot.
+ * Compare slot indexes because two slots can contain the same buffer number.
+ * This function only advances *sweep_cursor for buffers consumed
+ * and added to the batch. The caller is responsible for advancing the cursor
+ * to the next candidate batch start.
+ *
+ * batch_limit is the largest batch we are allowed to construct given the
+ * remaining blocks in the table, the number of available pins, and the
+ * current configuration.
+ *
+ * batch is an output parameter that this function will fill with the needed
+ * information to issue this IO.
+ */
+static void
+ExtendWriteBuffersOperationFromRing(BufferAccessStrategy strategy,
+									int start_slot,
+									uint32 batch_limit,
+									bool allow_pending_wal,
+									WriteBuffersOperation *batch,
+									int *sweep_cursor)
+{
+	BlockNumber batch_start = GetBufferDescriptor(batch->buffers[0] - 1)->tag.blockNum;
+	BufferTag	require;
+
+	Assert(batch_limit > 1);
+
+	/*
+	 * This should only be used to extend batches since it may reject flushing
+	 * the buffer.
+	 */
+	Assert(batch->n >= 1);
+
+	InitBufferTag(&require, &batch->reln->smgr_rlocator.locator,
+				  batch->forkno, InvalidBlockNumber);
+
+	/*
+	 * Now assemble a run of blocks to write out. Our victim buffer is already
+	 * included in the batch (at the head) and we should only start looking
+	 * forward from that buffer for adjacent blocks to include in the batch.
+	 *
+	 * batch->n is advanced in the loop body when a buffer is added.
+	 */
+	while (batch->n < batch_limit)
+	{
+		Buffer		bufnum;
+		BufferDesc *bufhdr;
+		XLogRecPtr	lsn;
+		int			next_cursor = *sweep_cursor;
+
+		/*
+		 * Don't advance the real sweep_cursor until we know if want to
+		 * consume it
+		 */
+		bufnum = StrategyNextBuffer(strategy, &next_cursor);
+
+		/* Completed one sweep of the strategy ring */
+		if (next_cursor == start_slot)
+			break;
+
+		/*
+		 * For BAS_BULKWRITE, once you hit an InvalidBuffer, the remaining
+		 * buffers in the ring will be invalid, so we're done.
+		 */
+		if (!BufferIsValid(bufnum))
+			break;
+
+		require.blockNum = batch_start + batch->n;
+
+		bufhdr = PrepareOrRejectEagerWriteBuffer(bufnum, &require,
+												 allow_pending_wal,
+												 &lsn);
+
+		/*
+		 * Stop when we encounter a buffer that will break the run. Do not
+		 * consume the ring slot; the caller may consider it the start of the
+		 * next batch. If it did not belong to this batch, we want to consider
+		 * it for the next batch. If it was rejected because it wasn't dirty
+		 * or there was a concurrent user, that may have changed by now, so it
+		 * is okay to do another round of checks next time. While a diabolical
+		 * pattern where every other buffer is rejected could lead to
+		 * pinning/locking and unpinning/unlocking many buffers, that should
+		 * be rare -- especially since we spot those conditions before taking
+		 * the pin and lock.
+		 */
+		if (bufhdr == NULL)
+			break;
+
+		/* This buffer belongs to the current run, so consume this ring slot. */
+		*sweep_cursor = next_cursor;
+
+		/* Add it to the batch */
+		batch->buffers[batch->n++] = BufferDescriptorGetBuffer(bufhdr);
+
+		/*
+		 * If this neighbor has pending WAL, its LSN may raise the target of
+		 * the batch's XLogFlush() call.
+		 */
+		if (lsn > batch->max_lsn)
+			batch->max_lsn = lsn;
+	}
 }
 
 /*
