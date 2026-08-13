@@ -383,21 +383,25 @@ sub test_eager_clean_combines_writes
 	));
 
 	####
-	# Test one big combined write when WriteBufferAndNeighbors() is called directly
+	# Limit eager cleaning to three of the six contiguous dirty blocks
 	####
 
 	dirty_blocks($psql, 'wc_victim', '0,1,2,3,4,5');
 	assert_blocks_dirty($node, 'wc_victim', '0,1,2,3,4,5', 't',
 		'contiguous buffers are dirty before direct eager clean');
 
+	$psql->query_safe('SET eager_clean_max_batch_size = 3');
 	flush_and_reset_io_stats($node, $psql);
 	$psql->query_safe("SELECT eager_clean_rel_block('wc_victim', 0)");
 	$psql->query_safe('SELECT pg_stat_force_next_flush()');
 
 	assert_writes($node, 'contiguous direct eager clean', 'client backend',
-		'normal', 1, 6 * $block_size);
-	assert_any_blocks_dirty($node, 'wc_victim', '0,1,2,3,4,5', 'f',
-		'direct eager clean wrote contiguous dirty buffers');
+		'normal', 1, 3 * $block_size);
+	assert_any_blocks_dirty($node, 'wc_victim', '0,1,2', 'f',
+		'direct eager clean wrote the first three buffers');
+	assert_blocks_dirty($node, 'wc_victim', '3,4,5', 't',
+		'direct eager clean left buffers beyond the cap dirty');
+	$psql->query_safe("SELECT eager_clean_rel_block('wc_victim', 3)");
 
 	####
 	# Test multiple single block writes when interspersed blocks are not in
