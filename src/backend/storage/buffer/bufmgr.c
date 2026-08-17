@@ -2626,67 +2626,32 @@ InitForwardWriteBuffersOperation(RelFileLocator locator, ForkNumber forkno,
 static Buffer
 GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 {
+	Buffer		bufnum = InvalidBuffer;
 	BufferDesc *buf_hdr;
-	Buffer		bufnum;
 	uint64		buf_state;
 	bool		from_ring;
 
-	/* we return here if a prospective victim buffer gets used concurrently */
-again:
-
-	/*
-	 * Select a victim buffer. The buffer is returned pinned and owned by this
-	 * backend. If given a strategy object, see whether it can select a
-	 * buffer; otherwise, or if the ring cannot provide one, get a buffer from
-	 * shared buffers using the clock sweep and record it in the ring.
-	 */
-	bufnum = InvalidBuffer;
 	if (strategy)
 		bufnum = GetBufferFromRing(strategy, &buf_state);
+
 	from_ring = BufferIsValid(bufnum);
+
+again:
 	if (!from_ring)
-	{
 		bufnum = GetBufferFromClocksweep(&buf_state);
-		if (strategy)
-			SetCurrentRingBuffer(strategy, bufnum);
-	}
+
 	buf_hdr = GetBufferDescriptor(bufnum - 1);
-
-	/*
-	 * We shouldn't have any other pins for this buffer.
-	 */
 	CheckBufferIsPinnedOnce(bufnum);
-
-	/*
-	 * If the buffer was dirty, try to write it out.  There is a race
-	 * condition here, another backend could dirty the buffer between
-	 * GetBufferFrom*() checking that it is not in use and invalidating the
-	 * buffer below. That's addressed by InvalidateVictimBuffer() verifying
-	 * that the buffer is not dirty.
-	 */
 	if (buf_state & BM_DIRTY)
 	{
-		Assert(buf_state & BM_TAG_VALID);
-		Assert(buf_state & BM_VALID);
-
-		if (from_ring && StrategyRejectBuffer(strategy, bufnum, buf_state))
-		{
-			UnpinBuffer(buf_hdr);
-			goto again;
-		}
-
 		/* Don't wait: a concurrent pinner may be waiting for us */
 		if (!BufferLockConditional(bufnum, buf_hdr, BUFFER_LOCK_SHARE_EXCLUSIVE))
 		{
-			/*
-			 * Someone else has locked the buffer, so give it up and loop back
-			 * to get another one.
-			 */
 			UnpinBuffer(buf_hdr);
+			from_ring = false;
 			goto again;
 		}
 
-		/* OK, do the I/O */
 		FlushBuffer(buf_hdr, NULL, IOOBJECT_RELATION, io_context);
 		BufferLockUnlock(bufnum, buf_hdr);
 
@@ -2694,16 +2659,16 @@ again:
 									  &buf_hdr->tag);
 	}
 
-	/*
-	 * If the buffer has an entry in the buffer mapping table, delete it. This
-	 * can fail because another backend could have pinned or dirtied the
-	 * buffer.
-	 */
+	/* Another backend may have pinned or dirtied the buffer meanwhile */
 	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr))
 	{
 		UnpinBuffer(buf_hdr);
+		from_ring = false;
 		goto again;
 	}
+
+	if (strategy)
+		SetCurrentRingBuffer(strategy, bufnum);
 
 	/* Count only successful claims that displaced a valid page */
 	if (buf_state & BM_VALID)
@@ -4744,8 +4709,7 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 	 * If a shared buffer which was added to the ring later because the
 	 * current strategy buffer is pinned or in use or because all strategy
 	 * buffers were dirty and rejected (for BAS_BULKREAD operations only)
-	 * requires flushing, this is counted as an IOCONTEXT_NORMAL IOOP_WRITE
-	 * (from_ring will be false).
+	 * requires flushing, this is counted as an IOCONTEXT_NORMAL IOOP_WRITE.
 	 *
 	 * When a strategy is not in use, the write can only be a "regular" write
 	 * of a dirty shared buffer (IOCONTEXT_NORMAL IOOP_WRITE).
