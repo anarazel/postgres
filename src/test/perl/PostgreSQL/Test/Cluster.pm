@@ -929,6 +929,53 @@ sub backup_fs_cold
 	return;
 }
 
+# Private routine to copy a directory tree with a native tool, which is a lot
+# cheaper than copying in perl, and can clone files, see init().  The
+# destination must not exist.  With exclude, that top-level entry of the source
+# isn't copied.  With follow_link, a symlink given as the source is followed;
+# robocopy always follows symlinks and junctions.
+sub _copy_tree
+{
+	my ($src, $dst, %params) = @_;
+
+	if ($PostgreSQL::Test::Utils::windows_os)
+	{
+		my @cmd = (qw(robocopy /E /NJS /NJH /NFL /NDL /NP), $src, $dst);
+		push @cmd, '/XD', "$src/$params{exclude}" =~ s{/}{\\}gr
+		  if defined $params{exclude};
+
+		# robocopy exits with 0 if it copied no files, 1 if it copied some
+		my $ret = PostgreSQL::Test::Utils::system_log(@cmd);
+		croak
+		  sprintf("failed to execute command \"%s\": $ret", join(" ", @cmd))
+		  if $ret & 127
+		  or $ret >> 8 > 1;
+	}
+	else
+	{
+		my @cmd = (
+			'cp',  ($Config{osname} eq 'darwin' ? '-c' : ()),
+			'-Rp', ($params{follow_link}        ? '-H' : '-P'));
+
+		if (defined $params{exclude})
+		{
+			my @entries =
+			  grep { $_ ne '.' && $_ ne '..' && $_ ne $params{exclude} }
+			  PostgreSQL::Test::Utils::slurp_dir($src);
+
+			mkdir($dst) or croak "mkdir $dst: $!";
+			PostgreSQL::Test::Utils::system_or_bail(@cmd,
+				(map { "$src/$_" } @entries), $dst)
+			  if @entries;
+		}
+		else
+		{
+			PostgreSQL::Test::Utils::system_or_bail(@cmd, $src, $dst);
+		}
+	}
+	return;
+}
+
 =pod
 
 =item $node->init_from_backup(root_node, backup_name, %params)
@@ -1066,23 +1113,37 @@ sub init_from_backup
 	else
 	{
 		my @tsoids;
+
 		rmdir($data_path);
 
-		# Copy the main backup. If we see a tablespace directory for which we
-		# have a tablespace mapping, skip it, but remember that we saw it.
-		PostgreSQL::Test::RecursiveCopy::copypath(
-			$backup_path,
-			$data_path,
-			filterfn => sub {
-				my ($path) = @_;
-				if ($path =~ /^pg_tblspc\/(\d+)$/
-					&& exists $params{tablespace_map}{$1})
+		# Copy everything but the tablespaces, which are copied individually
+		# below.
+		_copy_tree($backup_path, $data_path, exclude => 'pg_tblspc');
+
+		# Copy the tablespaces.  If we have a tablespace mapping for a
+		# tablespace, skip it, but remember that we saw it.  A symlink to a
+		# tablespace outside the backup can only be copied to a new location
+		# given by a tablespace mapping.
+		if (-d "$backup_path/pg_tblspc")
+		{
+			mkdir("$data_path/pg_tblspc")
+			  or croak "mkdir $data_path/pg_tblspc: $!";
+			foreach my $tsoid (grep { $_ ne '.' && $_ ne '..' }
+				PostgreSQL::Test::Utils::slurp_dir("$backup_path/pg_tblspc"))
+			{
+				if (exists $params{tablespace_map}{$tsoid})
 				{
-					push @tsoids, $1;
-					return 0;
+					push @tsoids, $tsoid;
+					next;
 				}
-				return 1;
-			});
+				croak
+				  "Cannot operate on symlink \"$backup_path/pg_tblspc/$tsoid\""
+				  if -l "$backup_path/pg_tblspc/$tsoid";
+				_copy_tree(
+					"$backup_path/pg_tblspc/$tsoid",
+					"$data_path/pg_tblspc/$tsoid");
+			}
+		}
 
 		if (@tsoids > 0)
 		{
@@ -1099,7 +1160,7 @@ sub init_from_backup
 
 				my $olddir = $backup_path . '/pg_tblspc/' . $tsoid;
 				my $newdir = $params{tablespace_map}{$tsoid};
-				PostgreSQL::Test::RecursiveCopy::copypath($olddir, $newdir);
+				_copy_tree($olddir, $newdir, follow_link => 1);
 
 				my $escaped_newdir = $newdir;
 				$escaped_newdir =~ s/\\/\\\\/g;
