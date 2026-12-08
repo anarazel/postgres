@@ -1062,6 +1062,22 @@ sub init_from_backup
 		# Close tablespace_map.
 		close($tsmap);
 	}
+	elsif (
+		!$PostgreSQL::Test::Utils::windows_os
+		&& !grep {
+			exists $params{tablespace_map}{$_}
+			  || -l "$backup_path/pg_tblspc/$_"
+		} PostgreSQL::Test::Utils::slurp_dir("$backup_path/pg_tblspc"))
+	{
+		# Unless tablespaces need to be handled, copy with cp, which can clone
+		# files, see init().
+		my @copycmd =
+		  $Config{osname} eq 'darwin' ? qw(cp -c -RPp) : qw(cp -RPp);
+
+		rmdir($data_path);
+		PostgreSQL::Test::Utils::system_or_bail(@copycmd, $backup_path,
+			$data_path);
+	}
 	else
 	{
 		my @tsoids;
