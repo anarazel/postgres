@@ -2435,7 +2435,11 @@ regression_main(int argc, char *argv[],
 		}
 		else
 		{
-#ifndef WIN32
+#if defined(__darwin__)
+			/* unlike GNU cp, macOS cp doesn't clone files by default */
+			const char *copycmd = "cp -c -RPp \"%s\" \"%s/data\"";
+			int			expected_exitcode = 0;
+#elif !defined(WIN32)
 			const char *copycmd = "cp -RPp \"%s\" \"%s/data\"";
 			int			expected_exitcode = 0;
 #else
