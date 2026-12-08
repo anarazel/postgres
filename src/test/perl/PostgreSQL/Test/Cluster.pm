@@ -687,6 +687,12 @@ sub init
 			@copycmd = qw(robocopy /E /NJS /NJH /NFL /NDL /NP);
 			$expected_exitcode = 1;    # 1 denotes files were copied
 		}
+		elsif ($Config{osname} eq 'darwin')
+		{
+			# Unlike GNU cp, macOS cp doesn't clone files by default.
+			@copycmd = qw(cp -c -RPp);
+			$expected_exitcode = 0;
+		}
 		else
 		{
 			@copycmd = qw(cp -RPp);
