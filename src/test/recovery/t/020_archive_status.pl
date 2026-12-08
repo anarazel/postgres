@@ -42,9 +42,13 @@ my $segment_name_1 = $primary->safe_psql('postgres',
 my $segment_path_1 = "pg_wal/archive_status/$segment_name_1";
 my $segment_path_1_ready = "$segment_path_1.ready";
 my $segment_path_1_done = "$segment_path_1.done";
+#
+# Only write a small WAL record before switching, more WAL could fill up the
+# segment with small segment sizes, which would leave additional segments to
+# be archived.
 $primary->safe_psql(
 	'postgres', q{
-	CREATE TABLE mine AS SELECT generate_series(1,10) AS x;
+	SELECT pg_logical_emit_message(false, 'test', 'test');
 	SELECT pg_switch_wal();
 	CHECKPOINT;
 });
@@ -120,7 +124,7 @@ my $segment_path_2_ready = "$segment_path_2.ready";
 my $segment_path_2_done = "$segment_path_2.done";
 $primary->safe_psql(
 	'postgres', q{
-	INSERT INTO mine SELECT generate_series(10,20) AS x;
+	SELECT pg_logical_emit_message(false, 'test', 'test');
 	CHECKPOINT;
 });
 
