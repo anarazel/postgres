@@ -51,6 +51,10 @@ $primary->init(allows_streaming => 1);
 $primary->append_conf('postgresql.conf', "log_min_messages = debug1");
 $primary->start();
 
+my $wal_segsize_mb = $primary->safe_psql('postgres',
+	qq[select setting::int / (1024 * 1024) from pg_settings where name = 'wal_segment_size']
+);
+
 # Check both initial wal_level and effective_wal_level values.
 test_wal_level($primary, "replica|replica",
 	"wal_level and effective_wal_level start with the same value 'replica'");
@@ -174,9 +178,9 @@ $primary->adjust_conf('postgresql.conf', 'max_wal_senders', '10');
 $primary->append_conf(
 	'postgresql.conf',
 	qq[
-min_wal_size = 32MB
-max_wal_size = 32MB
-max_slot_wal_keep_size = 16MB
+min_wal_size = @{[ 2 * $wal_segsize_mb ]}MB
+max_wal_size = @{[ 2 * $wal_segsize_mb ]}MB
+max_slot_wal_keep_size = ${wal_segsize_mb}MB
 ]);
 $primary->start;
 
