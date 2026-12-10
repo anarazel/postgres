@@ -1811,6 +1811,30 @@ sub _set_pg_version
 	  unless defined $self->{_pg_version};
 }
 
+# Instrumentation: name psql's connections after the test code location that
+# caused them, as "<file>:<line>:<function>", using the innermost caller
+# outside of the PostgreSQL::Test modules. Tests that check application_name
+# can disable this by setting $tag_connections to 0.
+our $tag_connections = 1;
+
+sub _connection_tag
+{
+	return $ENV{PGAPPNAME} unless $tag_connections;
+	for (my $i = 1;; $i++)
+	{
+		my ($pkg, $file, $line, $sub) = caller($i);
+		last unless defined $file;
+		next if $file =~ m{PostgreSQL[/\\]Test[/\\]};
+		$sub =~ s/.*:://;
+		my $tag = basename($file, '.pl') . ":$line:$sub";
+
+		# Longer names get truncated with a NOTICE, which e.g.
+		# poll_query_until() treats as failure.
+		return substr($tag, 0, 63);
+	}
+	return basename($0);
+}
+
 # Private routine to return a copy of the environment with the PATH and
 # (DY)LD_LIBRARY_PATH correctly set when there is an install path set for
 # the node.
@@ -2241,7 +2265,7 @@ sub psql
 {
 	my ($self, $dbname, $sql, %params) = @_;
 
-	local %ENV = $self->_get_env();
+	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
 
 	my $stdout = $params{stdout};
 	my $stderr = $params{stderr};
@@ -2460,7 +2484,7 @@ sub background_psql
 {
 	my ($self, $dbname, %params) = @_;
 
-	local %ENV = $self->_get_env();
+	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
 
 	my $replication = $params{replication};
 	my $timeout = undef;
@@ -2534,7 +2558,7 @@ sub interactive_psql
 {
 	my ($self, $dbname, %params) = @_;
 
-	local %ENV = $self->_get_env();
+	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
 
 	# Since the invoked psql will believe it's interactive, it will use
 	# readline/libedit if available.  We need to adjust some environment
@@ -2816,7 +2840,7 @@ sub poll_query_until
 {
 	my ($self, $dbname, $query, $expected) = @_;
 
-	local %ENV = $self->_get_env();
+	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
 
 	$expected = 't' unless defined($expected);    # default value
 
