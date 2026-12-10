@@ -25,6 +25,35 @@
 #include <assert.h>
 #include <sys/stat.h>
 
+/*
+ * XXX instrumentation: report retry loops, which are silent for the first
+ * few seconds otherwise.
+ */
+static void
+instr_retry(const char *what, const char *path, unsigned long err, int loops,
+			bool done)
+{
+	int			save_errno = errno;
+	DWORD		save_lasterror = GetLastError();
+
+#ifndef FRONTEND
+	if (done)
+		elog(LOG, "instr: %s(\"%s\") finished after %d retries, error %lu",
+			 what, path, loops, err);
+	else
+		elog(LOG, "instr: %s(\"%s\") retrying, error %lu", what, path, err);
+#else
+	if (done)
+		fprintf(stderr, "instr: %s(\"%s\") finished after %d retries, error %lu\n",
+				what, path, loops, err);
+	else
+		fprintf(stderr, "instr: %s(\"%s\") retrying, error %lu\n", what, path, err);
+#endif
+
+	SetLastError(save_lasterror);
+	errno = save_errno;
+}
+
 static int
 openFlagsToCreateFileFlags(int openFlags)
 {
@@ -128,6 +157,9 @@ pgwin32_open_handle(const char *fileName, int fileFlags, bool backup_semantics)
 						 errhint("You might have antivirus, backup, or similar software interfering with the database system.")));
 #endif
 
+			if (loops == 0)
+				instr_retry("open", fileName, err, loops, false);
+
 			if (loops < 300)
 			{
 				pg_usleep(100000);
@@ -157,9 +189,16 @@ pgwin32_open_handle(const char *fileName, int fileFlags, bool backup_semantics)
 				err = ERROR_FILE_NOT_FOUND;
 		}
 
+		/* after the NT status check above, which this might clobber */
+		if (loops > 0)
+			instr_retry("open", fileName, err, loops, true);
+
 		_dosmaperr(err);
 		return INVALID_HANDLE_VALUE;
 	}
+
+	if (loops > 0)
+		instr_retry("open", fileName, 0, loops, true);
 
 	return h;
 }
