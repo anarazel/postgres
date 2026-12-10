@@ -14,7 +14,11 @@
 
 #include "postgres_fe.h"
 
+#include <time.h>
 #include <unistd.h>
+#ifndef WIN32
+#include <sys/time.h>
+#endif
 
 #include "common/logging.h"
 
@@ -22,6 +26,7 @@ enum pg_log_level __pg_log_level;
 
 static const char *progname;
 static int	log_flags;
+static bool log_timestamps = false;
 
 static void (*log_pre_callback) (void);
 static void (*log_locus_callback) (const char **, uint64 *);
@@ -97,6 +102,9 @@ pg_logging_init(const char *argv0)
 	if (color_terminal)
 		color_terminal = enable_vt_processing();
 #endif
+
+	/* XXX instrumentation: prefix messages with wall-clock timestamps */
+	log_timestamps = getenv("PG_LOG_TIMESTAMPS") != NULL;
 
 	/* usually the default, but not on Windows */
 	setvbuf(stderr, NULL, _IONBF, 0);
@@ -260,6 +268,18 @@ pg_log_generic_v(enum pg_log_level level, enum pg_log_part part,
 
 	if (log_locus_callback)
 		log_locus_callback(&filename, &lineno);
+
+	if (log_timestamps)
+	{
+		struct timeval tv;
+		time_t		secs;
+		char		tsbuf[32];
+
+		gettimeofday(&tv, NULL);
+		secs = tv.tv_sec;
+		strftime(tsbuf, sizeof(tsbuf), "%Y-%m-%d %H:%M:%S", gmtime(&secs));
+		fprintf(stderr, "%s.%06ld UTC ", tsbuf, (long) tv.tv_usec);
+	}
 
 	fmt = _(fmt);
 
