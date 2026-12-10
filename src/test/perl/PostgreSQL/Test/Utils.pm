@@ -961,6 +961,25 @@ sub dir_symlink
 	croak "No $newname" unless -e $newname;
 }
 
+# XXX instrumentation: write a command's full output to the test log only
+# (STDOUT is redirected to the log file), even if the command did what was
+# expected.
+sub _log_command_output
+{
+	my ($stdout, $stderr) = @_;
+
+	for my $channel ([ 'stdout', $stdout ], [ 'stderr', $stderr ])
+	{
+		my ($name, $output) = @$channel;
+		next unless defined $output && $output ne '';
+		print "-------------- $name --------------\n";
+		print $output;
+		print "\n" unless $output =~ /\n\z/;
+	}
+	print "-------------- end of output --------------\n";
+	return;
+}
+
 # Log command output. Truncates to first/last 30 lines if over 60 lines.
 sub _diag_command_output
 {
@@ -1011,6 +1030,7 @@ sub command_ok
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
 	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	_log_command_output($stdout, $stderr);
 	ok($result, $test_name) or do
 	{
 		diag("---------- command failed ----------");
@@ -1034,6 +1054,7 @@ sub command_fails
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
 	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	_log_command_output($stdout, $stderr);
 	ok(!$result, $test_name) or do
 	{
 		diag("-- command succeeded unexpectedly --");
