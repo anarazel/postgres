@@ -74,6 +74,17 @@ for my $testname (@tests)
 
 # There were changes to query cancellation in protocol version 3.2, so
 # test separately that it still works the old protocol version too.
+# XXX instrumentation: uniqviol again, without per-query/result output
+{
+	local $ENV{PIPELINE_QUIET} = 1;
+	$node->command_ok(
+		[
+			'libpq_pipeline', '-r' => $numrows, 'uniqviol',
+			$node->connstr('postgres') . " max_protocol_version=latest"
+		],
+		"libpq_pipeline uniqviol quiet");
+}
+
 $node->command_ok(
 	[
 		'libpq_pipeline', 'cancel',
