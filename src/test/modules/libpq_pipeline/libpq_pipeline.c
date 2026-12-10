@@ -21,6 +21,10 @@
 #include "catalog/pg_type_d.h"
 #include "libpq-fe.h"
 #include "pg_getopt.h"
+#include "portability/instr_time.h"
+
+/* XXX instrumentation: PIPELINE_QUIET suppresses per-query/result output */
+static bool quiet_progress = false;
 
 
 static void exit_nicely(PGconn *conn);
@@ -1959,6 +1963,27 @@ test_uniqviol(PGconn *conn)
 	int			socketful = 0;
 	fd_set		in_fds;
 	fd_set		out_fds;
+	instr_time	t0;
+	instr_time	t1;
+	instr_time	test_start;
+	double		ms_print = 0,
+				ms_send = 0,
+				ms_flush = 0,
+				ms_select = 0,
+				ms_consume = 0,
+				ms_results = 0;
+	int			burst = 0;
+
+#define INSTR_START() INSTR_TIME_SET_CURRENT(t0)
+#define INSTR_ADD(var) \
+	do { INSTR_TIME_SET_CURRENT(t1); INSTR_TIME_SUBTRACT(t1, t0); \
+		 (var) += INSTR_TIME_GET_MILLISEC(t1); } while (0)
+#define INSTR_REPORT(what) \
+	fprintf(stderr, "\ninstr: %s after %d queries (%d in burst): print %.1f ms, send %.1f ms, flush %.1f ms, select %.1f ms, consume %.1f ms, results %.1f ms\n", \
+			(what), numsent, burst, ms_print, ms_send, ms_flush, ms_select, ms_consume, ms_results)
+
+	pg_initialize_timing();
+	INSTR_TIME_SET_CURRENT(test_start);
 
 	fprintf(stderr, "uniqviol ...");
 
@@ -2009,8 +2034,10 @@ test_uniqviol(PGconn *conn)
 				break;
 			}
 
+			INSTR_START();
 			res = PQgetResult(conn);
 			new_error = process_result(conn, res, results, numsent);
+			INSTR_ADD(ms_results);
 			if (new_error && got_error)
 				pg_fatal("got two errors");
 			got_error |= new_error;
@@ -2031,15 +2058,19 @@ test_uniqviol(PGconn *conn)
 		FD_ZERO(&in_fds);
 		FD_SET(sock, &in_fds);
 
+		INSTR_START();
 		if (select(sock + 1, &in_fds, write_done ? NULL : &out_fds, NULL, NULL) == -1)
 		{
 			if (errno == EINTR)
 				continue;
 			pg_fatal("select() failed: %m");
 		}
+		INSTR_ADD(ms_select);
 
+		INSTR_START();
 		if (FD_ISSET(sock, &in_fds) && PQconsumeInput(conn) == 0)
 			pg_fatal("PQconsumeInput failed: %s", PQerrorMessage(conn));
+		INSTR_ADD(ms_consume);
 
 		/*
 		 * If the socket is writable and we haven't finished sending queries,
@@ -2055,6 +2086,7 @@ test_uniqviol(PGconn *conn)
 				 * provoke uniqueness violation exactly once after having
 				 * switched to read mode.
 				 */
+				INSTR_START();
 				if (switched >= 1 && !error_sent && ctr % socketful >= socketful / 2)
 				{
 					sprintf(paramValue0, "%d", numsent / 2);
@@ -2063,13 +2095,18 @@ test_uniqviol(PGconn *conn)
 				}
 				else
 				{
-					fprintf(stderr, ".");
+					if (!quiet_progress)
+						fprintf(stderr, ".");
 					sprintf(paramValue0, "%d", ctr++);
 				}
+				INSTR_ADD(ms_print);
 
+				INSTR_START();
 				if (PQsendQueryPrepared(conn, "insertion", 2, paramValues, NULL, NULL, 0) != 1)
 					pg_fatal("failed to execute prepared query: %s", PQerrorMessage(conn));
+				INSTR_ADD(ms_send);
 				numsent++;
+				burst++;
 
 				/* Are we done writing? */
 				if (socketful != 0 && numsent % socketful == 42 && error_sent)
@@ -2079,11 +2116,15 @@ test_uniqviol(PGconn *conn)
 					write_done = true;
 					fprintf(stderr, "\ndone writing\n");
 					PQflush(conn);
+					INSTR_REPORT("done writing");
+					burst = 0;
 					break;
 				}
 
 				/* is the outgoing socket full? */
+				INSTR_START();
 				flush = PQflush(conn);
+				INSTR_ADD(ms_flush);
 				if (flush == -1)
 					pg_fatal("failed to flush: %s", PQerrorMessage(conn));
 				if (flush == 1)
@@ -2091,6 +2132,8 @@ test_uniqviol(PGconn *conn)
 					if (socketful == 0)
 						socketful = numsent;
 					fprintf(stderr, "\nswitch to reading\n");
+					INSTR_REPORT("switch to reading");
+					burst = 0;
 					switched++;
 					break;
 				}
@@ -2100,6 +2143,12 @@ test_uniqviol(PGconn *conn)
 
 	if (!got_error)
 		pg_fatal("did not get expected error");
+
+	INSTR_REPORT("end");
+	INSTR_TIME_SET_CURRENT(t1);
+	INSTR_TIME_SUBTRACT(t1, test_start);
+	fprintf(stderr, "instr: socketful %d, %d results, total %.1f ms\n",
+			socketful, results, INSTR_TIME_GET_MILLISEC(t1));
 
 	fprintf(stderr, "ok\n");
 }
@@ -2128,13 +2177,15 @@ process_result(PGconn *conn, PGresult *res, int results, int numsent)
 			break;
 
 		case PGRES_TUPLES_OK:
-			fprintf(stderr, "result %d/%d: %s\n", results, numsent, PQgetvalue(res, 0, 0));
+			if (!quiet_progress)
+				fprintf(stderr, "result %d/%d: %s\n", results, numsent, PQgetvalue(res, 0, 0));
 			PQclear(res);
 			consume_null_result(conn);
 			break;
 
 		case PGRES_PIPELINE_ABORTED:
-			fprintf(stderr, "result %d/%d: pipeline aborted\n", results, numsent);
+			if (!quiet_progress)
+				fprintf(stderr, "result %d/%d: pipeline aborted\n", results, numsent);
 			PQclear(res);
 			consume_null_result(conn);
 			break;
@@ -2188,6 +2239,8 @@ main(int argc, char **argv)
 	int			numrows = 10000;
 	PGresult   *res;
 	int			c;
+
+	quiet_progress = getenv("PIPELINE_QUIET") != NULL;
 
 	while ((c = getopt(argc, argv, "r:t:")) != -1)
 	{
