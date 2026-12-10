@@ -41,6 +41,9 @@ my $dbname = 'postgres';
 my $username = 'test1';
 my $application = '001_auth.pl';
 
+# The log messages checked below include application_name
+$PostgreSQL::Test::Cluster::tag_connections = 0;
+
 # Construct a pgpass file to make sure we don't use it
 append_to_file($pgpass, '*:*:*:*:abc123');
 
