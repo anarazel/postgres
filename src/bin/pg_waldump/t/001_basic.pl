@@ -339,7 +339,7 @@ sub test_pg_waldump
 
 	my ($stdout, $stderr);
 
-	my $result = IPC::Run::run [
+	my $result = PostgreSQL::Test::Utils::run_capture [
 		'pg_waldump', @opts,
 		'--start' => $startlsn,
 		'--end' => $endlsn,
