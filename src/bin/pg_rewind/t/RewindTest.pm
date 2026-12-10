@@ -258,7 +258,6 @@ sub run_pg_rewind
 		command_ok(
 			[
 				'pg_rewind',
-				'--debug',
 				'--source-pgdata' => $standby_pgdata,
 				'--target-pgdata' => $primary_pgdata,
 				'--no-sync',
@@ -273,7 +272,6 @@ sub run_pg_rewind
 		command_ok(
 			[
 				'pg_rewind',
-				'--debug',
 				'--source-server' => $standby_connstr,
 				'--target-pgdata' => $primary_pgdata,
 				'--no-sync',
@@ -336,7 +334,6 @@ sub run_pg_rewind
 		command_ok(
 			[
 				'pg_rewind',
-				'--debug',
 				'--source-pgdata' => $standby_pgdata,
 				'--target-pgdata' => $primary_pgdata,
 				'--no-sync',
