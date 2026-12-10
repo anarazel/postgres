@@ -16,6 +16,7 @@
 #include "filemap.h"
 #include "lib/stringinfo.h"
 #include "pg_rewind.h"
+#include "portability/instr_time.h"
 #include "port/pg_bswap.h"
 #include "rewind_source.h"
 
@@ -261,7 +262,9 @@ libpq_traverse_files(rewind_source *source, process_file_callback_t callback)
 		"FROM files\n"
 		"LEFT OUTER JOIN pg_tablespace ON files.path = 'pg_tblspc/'\n"
 		"                             AND oid::text = files.filename\n";
+	pg_log_debug("instr: sending file list query");
 	res = PQexec(conn, sql);
+	pg_log_debug("instr: received file list, %d rows", PQntuples(res));
 
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 		pg_fatal("could not fetch file list: %s",
@@ -425,11 +428,15 @@ process_queued_fetch_requests(libpq_source *src)
 	const char *params[3];
 	PGresult   *res;
 	int			chunkno;
+	instr_time	start;
+	instr_time	duration;
+	int64		nbytes = 0;
 
 	if (src->num_requests == 0)
 		return;
 
 	pg_log_debug("getting %d file chunks", src->num_requests);
+	INSTR_TIME_SET_CURRENT(start);
 
 	/*
 	 * The prepared statement, 'fetch_chunks_stmt', takes three arrays with
@@ -590,6 +597,7 @@ process_queued_fetch_requests(libpq_source *src)
 			open_target_file(filename, false);
 
 			write_target_range(chunk, chunkoff, chunksize);
+			nbytes += chunksize;
 		}
 
 		pg_free(filename);
@@ -599,6 +607,11 @@ process_queued_fetch_requests(libpq_source *src)
 	}
 	if (chunkno != src->num_requests)
 		pg_fatal("unexpected number of data chunks received");
+
+	INSTR_TIME_SET_CURRENT(duration);
+	INSTR_TIME_SUBTRACT(duration, start);
+	pg_log_debug("instr: fetched %d chunks, %lld bytes in %.1f ms",
+				 chunkno, (long long) nbytes, INSTR_TIME_GET_MILLISEC(duration));
 
 	src->num_requests = 0;
 }
