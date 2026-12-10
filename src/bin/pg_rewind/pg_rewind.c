@@ -29,6 +29,7 @@
 #include "filemap.h"
 #include "getopt_long.h"
 #include "pg_rewind.h"
+#include "portability/instr_time.h"
 #include "rewind_source.h"
 #include "storage/bufpage.h"
 
@@ -158,6 +159,7 @@ main(int argc, char **argv)
 	filemap_t  *filemap;
 
 	pg_logging_init(argv[0]);
+	pg_initialize_timing();
 	set_pglocale_pgservice(argv[0], PG_TEXTDOMAIN("pg_rewind"));
 	progname = get_progname(argv[0]);
 
@@ -522,10 +524,12 @@ main(int argc, char **argv)
 	 */
 	if (showprogress)
 		pg_log_info("reading source file list");
+	pg_log_debug("instr: traversing source files");
 	source->traverse_files(source, &process_source_file);
 
 	if (showprogress)
 		pg_log_info("reading target file list");
+	pg_log_debug("instr: traversing target data directory");
 	traverse_datadir(datadir_target, &process_target_file);
 
 	/*
@@ -535,6 +539,7 @@ main(int argc, char **argv)
 	 */
 	if (showprogress)
 		pg_log_info("reading WAL in target");
+	pg_log_debug("instr: reading target WAL");
 	extractPageMap(datadir_target, chkptrec, lastcommontliIndex,
 				   target_wal_endrec, restore_command);
 
@@ -542,6 +547,7 @@ main(int argc, char **argv)
 	 * We have collected all information we need from both systems. Decide
 	 * what to do with each file.
 	 */
+	pg_log_debug("instr: deciding file actions");
 	filemap = decide_file_actions(last_common_segno);
 	if (showprogress)
 		calculate_totals(filemap);
@@ -570,11 +576,13 @@ main(int argc, char **argv)
 	 * This is the point of no return. Once we start copying things, there is
 	 * no turning back!
 	 */
+	pg_log_debug("instr: performing rewind");
 	perform_rewind(filemap, source, chkptrec, chkpttli, chkptredo,
 				   divergerec);
 
 	if (showprogress)
 		pg_log_info("syncing target data directory");
+	pg_log_debug("instr: syncing target");
 	sync_target_dir();
 
 	/* Also update the standby configuration, if requested. */
@@ -591,6 +599,7 @@ main(int argc, char **argv)
 		conn = NULL;
 	}
 
+	pg_log_debug("instr: done");
 	pg_log_info("Done!");
 
 	return 0;
@@ -614,6 +623,12 @@ perform_rewind(filemap_t *filemap, rewind_source *source,
 	ControlFileData ControlFile_new;
 	size_t		size;
 	char	   *buffer;
+	instr_time	all_start;
+	instr_time	entry_start;
+	instr_time	now;
+	int			nslow = 0;
+
+	INSTR_TIME_SET_CURRENT(all_start);
 
 	/*
 	 * Execute the actions in the file map, fetching data from the source
@@ -622,6 +637,8 @@ perform_rewind(filemap_t *filemap, rewind_source *source,
 	for (int i = 0; i < filemap->nentries; i++)
 	{
 		file_entry_t *entry = filemap->entries[i];
+
+		INSTR_TIME_SET_CURRENT(entry_start);
 
 		/*
 		 * If this is a relation file, copy the modified blocks.
@@ -675,10 +692,27 @@ perform_rewind(filemap_t *filemap, rewind_source *source,
 				pg_fatal("no action decided for file \"%s\"", entry->path);
 				break;
 		}
+
+		INSTR_TIME_SET_CURRENT(now);
+		INSTR_TIME_SUBTRACT(now, entry_start);
+		if (INSTR_TIME_GET_MILLISEC(now) > 10)
+		{
+			nslow++;
+			pg_log_debug("instr: slow entry \"%s\" (action %d, pagemap %d): %.1f ms",
+						 entry->path, (int) entry->action,
+						 entry->target_pages_to_overwrite.bitmapsize > 0,
+						 INSTR_TIME_GET_MILLISEC(now));
+		}
 	}
+
+	INSTR_TIME_SET_CURRENT(now);
+	INSTR_TIME_SUBTRACT(now, all_start);
+	pg_log_debug("instr: processed %d entries in %.1f ms, %d slower than 10 ms",
+				 filemap->nentries, INSTR_TIME_GET_MILLISEC(now), nslow);
 
 	/* Complete any remaining range-fetches that we queued up above. */
 	source->finish_fetch(source);
+	pg_log_debug("instr: finished fetching");
 
 	close_target_file();
 
@@ -729,6 +763,7 @@ perform_rewind(filemap_t *filemap, rewind_source *source,
 		chkpttli = ControlFile_source.checkPointCopy.ThisTimeLineID;
 		chkptrec = ControlFile_source.checkPoint;
 	}
+	pg_log_debug("instr: creating backup label");
 	createBackupLabel(chkptredo, chkpttli, chkptrec);
 
 	/*
@@ -1327,6 +1362,7 @@ ensureCleanShutdown(const char *argv0)
 		pg_log_error_detail("Command was: %s", postgres_cmd->data);
 		exit(1);
 	}
+	pg_log_debug("instr: single-user crash recovery finished");
 
 	destroyPQExpBuffer(postgres_cmd);
 }
