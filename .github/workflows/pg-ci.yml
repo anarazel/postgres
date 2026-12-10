@@ -889,8 +889,7 @@ jobs:
         slice: [1, 2]
 
     env:
-      # Avoid port conflicts between concurrent tap tests
-      PG_TEST_USE_UNIX_SOCKETS: 1
+      # XXX instrumentation: use TCP, to compare with unix sockets
       TAR: "c:/windows/system32/tar.exe"
 
       MESON_FEATURES: >-
@@ -1091,8 +1090,7 @@ jobs:
     runs-on: ${{ needs.setup.outputs.runs_on_windows }}
     timeout-minutes: 60
     env:
-      # Avoid port conflicts between concurrent tap tests
-      PG_TEST_USE_UNIX_SOCKETS: 1
+      # XXX instrumentation: use TCP, to compare with unix sockets
       TAR: "c:/windows/system32/tar.exe"
 
       MSYS: winjitdebug
