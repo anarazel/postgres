@@ -77,6 +77,24 @@ messages. Currently the following controls are available:
   addressing portability issues affecting only a subset of platforms.
 
 
+Summary of a run
+================
+
+The "Summary" job summarizes each CI run on the run's summary page: how
+long each job spent setting up, building and testing, the first failure in
+time (usually the one to look at first), and how busy each job kept its
+machine.  To collect that, each job runs src/tools/ci/resmon.py in the
+background, to record the system-wide CPU, memory and disk usage, and
+"src/tools/ci/gha_summary.py job" at the end, to collect the test results and
+the resource usage of each test, which testwrap records in
+resource_usage.json in the test's directory.  The summary job combines these
+with the job and step timings from the GitHub API, using
+"src/tools/ci/gha_summary.py run", and plots the recorded resource usage.
+It also uploads summary.html, a self-contained version of the summary that
+includes the plots and the runtime of each test in each job, and links to it
+from the run's summary page.
+
+
 Controlling which runners CI uses
 =================================
 
