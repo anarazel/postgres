@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
 import shutil
 import subprocess
 import os
 import sys
+import threading
+import time
 
 parser = argparse.ArgumentParser()
 
@@ -17,6 +20,170 @@ parser.add_argument('--tests', help='tests', nargs='*')
 parser.add_argument('--skip', help='skip test (with reason)', type=str)
 parser.add_argument('--pg-test-extra', help='extra tests', type=str)
 parser.add_argument('test_command', nargs='*')
+
+
+# Resource usage accounting
+#
+# The resource usage of the test and of all processes it starts is recorded
+# in resource_usage.json in the test's directory.  Processes that outlive
+# their parent, like a postmaster started by pg_ctl, are not covered by
+# RUSAGE_CHILDREN unless we wait for them ourselves.  On Linux we therefore
+# become a "child subreaper", so that such processes are reparented to us,
+# and reap them, like init otherwise would, while the test runs and once it
+# is done.  On Windows the test is run in a job object, which accounts for
+# all processes in it.  Elsewhere the usage of such processes is missing,
+# which "complete" in the output indicates.
+
+def resource_usage_start():
+    if sys.platform == 'win32':
+        return windows_job_start()
+    if sys.platform == 'linux':
+        import ctypes
+        PR_SET_CHILD_SUBREAPER = 36
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0:
+            return 'subreaper'
+    return None
+
+
+def reap_orphans(test_pid):
+    """
+    Reap the processes reparented to us while the test runs.  Tests rely on
+    that happening promptly, e.g. to start a new postmaster after killing the
+    old one.  The test process itself is left to subprocess.
+    """
+    while True:
+        try:
+            info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if info is None or info.si_pid == test_pid:
+            return
+        try:
+            os.waitpid(info.si_pid, 0)
+        except ChildProcessError:
+            pass
+
+
+def resource_usage_finish(state, testdir, wall):
+    if sys.platform == 'win32':
+        usage = windows_job_usage(state)
+    else:
+        import resource
+
+        if state == 'subreaper':
+            # Wait for the reparented processes still running.
+            while True:
+                try:
+                    os.wait()
+                except ChildProcessError:
+                    break
+
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        usage = {
+            'complete': state == 'subreaper',
+            'user_s': ru.ru_utime,
+            'system_s': ru.ru_stime,
+            # bytes on macOS, kilobytes elsewhere
+            'maxrss_kb': ru.ru_maxrss // (1024 if sys.platform == 'darwin' else 1),
+            'minflt': ru.ru_minflt,
+            'majflt': ru.ru_majflt,
+            'inblock': ru.ru_inblock,
+            'oublock': ru.ru_oublock,
+            'nvcsw': ru.ru_nvcsw,
+            'nivcsw': ru.ru_nivcsw,
+        }
+    if usage is None:
+        return
+    usage['wall_s'] = wall
+
+    with open(os.path.join(testdir, 'resource_usage.json'), 'w') as f:
+        json.dump(usage, f)
+    print('# resource usage: wall {:.1f}s, user {:.1f}s, system {:.1f}s{}'.format(
+        wall, usage['user_s'], usage['system_s'],
+        '' if usage['complete'] else ' (incomplete)'))
+
+
+def windows_job_start():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE,
+                                                  wintypes.HANDLE]
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job or not kernel32.AssignProcessToJobObject(
+            job, kernel32.GetCurrentProcess()):
+        print('# could not set up job object for resource usage: error {}'.format(
+            ctypes.get_last_error()))
+        return None
+    return (kernel32, job)
+
+
+def windows_job_usage(state):
+    if state is None:
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32, job = state
+
+    class BasicAccounting(ctypes.Structure):
+        _fields_ = [('TotalUserTime', ctypes.c_int64),
+                    ('TotalKernelTime', ctypes.c_int64),
+                    ('ThisPeriodTotalUserTime', ctypes.c_int64),
+                    ('ThisPeriodTotalKernelTime', ctypes.c_int64),
+                    ('TotalPageFaultCount', ctypes.c_uint32),
+                    ('TotalProcesses', ctypes.c_uint32),
+                    ('ActiveProcesses', ctypes.c_uint32),
+                    ('TotalTerminatedProcesses', ctypes.c_uint32)]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in (
+            'ReadOperationCount', 'WriteOperationCount',
+            'OtherOperationCount', 'ReadTransferCount',
+            'WriteTransferCount', 'OtherTransferCount')]
+
+    class BasicAndIoAccounting(ctypes.Structure):
+        _fields_ = [('BasicInfo', BasicAccounting),
+                    ('IoInfo', IoCounters)]
+
+    JobObjectBasicAndIoAccountingInformation = 8
+
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD)]
+
+    info = BasicAndIoAccounting()
+    if not kernel32.QueryInformationJobObject(
+            job, JobObjectBasicAndIoAccountingInformation,
+            ctypes.byref(info), ctypes.sizeof(info), None):
+        print('# could not query job object for resource usage: error {}'.format(
+            ctypes.get_last_error()))
+        return None
+
+    b, io = info.BasicInfo, info.IoInfo
+    return {
+        'complete': True,
+        # in units of 100ns
+        'user_s': b.TotalUserTime / 1e7,
+        'system_s': b.TotalKernelTime / 1e7,
+        'processes': b.TotalProcesses,
+        'active_processes': b.ActiveProcesses,
+        'page_faults': b.TotalPageFaultCount,
+        'read_ops': io.ReadOperationCount,
+        'write_ops': io.WriteOperationCount,
+        'other_ops': io.OtherOperationCount,
+        'read_bytes': io.ReadTransferCount,
+        'write_bytes': io.WriteTransferCount,
+        'other_bytes': io.OtherTransferCount,
+    }
+
 
 args = parser.parse_args()
 
@@ -61,7 +228,12 @@ else:
     if args.tests:
         args.test_command.extend(args.tests)
 
+usage_state = resource_usage_start()
+start_time = time.monotonic()
+
 sp = subprocess.Popen(args.test_command, env=env_dict, stdout=subprocess.PIPE)
+if usage_state == 'subreaper':
+    threading.Thread(target=reap_orphans, args=(sp.pid,), daemon=True).start()
 # Meson categorizes a passing TODO test point as bad
 # (https://github.com/mesonbuild/meson/issues/13183).  Remove the TODO
 # directive, so Meson computes the file result like Perl does.  This could
@@ -73,6 +245,8 @@ for line in sp.stdout:
     sys.stdout.buffer.write(line)
     sys.stdout.flush()
 returncode = sp.wait()
+
+resource_usage_finish(usage_state, testdir, time.monotonic() - start_time)
 
 if returncode == 0:
     print('# test succeeded')
