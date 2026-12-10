@@ -1,0 +1,106 @@
+# XXX experiment: measure the stderr write behaviour of Windows programs, with
+# MSVC (debug and release CRT) and MinGW (UCRT64) builds, directly and via
+# IPC::Run.  See src/tools/ci/stderr_probe/.
+name: stderr probe
+
+on: push
+
+jobs:
+  msvc:
+    name: stderr probe - Visual Studio
+    runs-on: ${{ vars.PG_CI_RUNS_ON_WINDOWS || 'windows-2025' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Disable Windows Defender
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -SubmitSamplesConsent NeverSend -MAPSReporting Disable
+
+      - uses: actions/checkout@v6
+
+      - name: Use Strawberry Perl
+        shell: pwsh
+        run: |
+          Add-Content $env:GITHUB_PATH "C:/Strawberry/perl/bin"
+
+      - name: Install IPC::Run
+        shell: pwsh
+        run: |
+          "o conf recommends_policy 0`no conf commit`nnotest install NJM/IPC-Run-20250809.0.tar.gz" | cpan
+          if (!$?) { throw 'cmdfail' }
+          perl -mIPC::Run -e 1
+          if (!$?) { throw 'cmdfail' }
+
+      - name: Locate Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcvarsall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
+          Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
+
+      - name: Build probe
+        run: |
+          call "%VCVARSALL%" x64
+          cl /nologo /Od /Zi /MDd /Fe:probe-msvc-debugcrt.exe src\tools\ci\stderr_probe\stderr_probe.c || exit 1
+          cl /nologo /O2 /MD /Fe:probe-msvc-releasecrt.exe src\tools\ci\stderr_probe\stderr_probe.c || exit 1
+
+      - name: Run probe
+        run: |
+          python src\tools\ci\stderr_probe\stderr_probe.py msvc probe-msvc-debugcrt.exe probe-msvc-releasecrt.exe
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: stderr-probe-msvc
+          path: ${{ runner.temp }}/stderr-probe-*.jsonl
+
+  mingw:
+    name: stderr probe - MinGW
+    runs-on: ${{ vars.PG_CI_RUNS_ON_WINDOWS || 'windows-2025' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Disable Windows Defender
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -SubmitSamplesConsent NeverSend -MAPSReporting Disable
+
+      - uses: actions/checkout@v6
+
+      - name: Install MSYS2
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: true
+          pacboy: >-
+            gcc:p
+            perl:p
+            python:p
+
+      - name: Install IPC::Run
+        run: |
+          (echo; echo o conf recommends_policy 0; echo notest install NJM/IPC-Run-20250809.0.tar.gz) | cpan
+          perl -mIPC::Run -e 1
+
+      - name: Build probe
+        run: |
+          gcc -O2 -o probe-mingw-ucrt.exe src/tools/ci/stderr_probe/stderr_probe.c
+
+      - name: Run probe
+        run: |
+          python src/tools/ci/stderr_probe/stderr_probe.py mingw probe-mingw-ucrt.exe
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: stderr-probe-mingw
+          path: ${{ runner.temp }}/stderr-probe-*.jsonl
