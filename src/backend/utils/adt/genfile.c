@@ -28,6 +28,7 @@
 #include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "portability/instr_time.h"
 #include "postmaster/syslogger.h"
 #include "replication/slot.h"
 #include "storage/fd.h"
@@ -99,9 +100,80 @@ convert_and_check_filename(text *arg)
  *
  * We read the whole of the file when bytes_to_read is negative.
  */
+/*
+ * XXX instrumentation: log slow file accesses, and periodic totals.
+ */
+typedef struct InstrFileStats
+{
+	const char *what;
+	int64		calls;
+	double		total_ms;
+} InstrFileStats;
+
+static InstrFileStats instr_stat = {"pg_stat_file"};
+static InstrFileStats instr_read = {"pg_read_binary_file"};
+static InstrFileStats instr_ls = {"pg_ls_dir"};
+
+static void
+instr_file_done(InstrFileStats *stats, const char *path, instr_time start)
+{
+	instr_time	duration;
+	double		ms;
+
+	/* not initialized in single-user mode */
+	if (!timing_initialized)
+		return;
+
+	INSTR_TIME_SET_CURRENT(duration);
+	INSTR_TIME_SUBTRACT(duration, start);
+	ms = INSTR_TIME_GET_MILLISEC(duration);
+
+	stats->calls++;
+	stats->total_ms += ms;
+	if (ms > 5)
+		elog(LOG, "instr: %s(\"%s\") took %.1f ms", stats->what, path, ms);
+	if (stats->calls % 250 == 0)
+		elog(LOG, "instr: %s: %lld calls, %.1f ms total",
+			 stats->what, (long long) stats->calls, stats->total_ms);
+}
+
+static int
+instr_stat_file(const char *filename, struct stat *fst)
+{
+	instr_time	start;
+	int			ret;
+	int			save_errno;
+
+	if (timing_initialized)
+		INSTR_TIME_SET_CURRENT(start);
+	ret = stat(filename, fst);
+	save_errno = errno;
+	instr_file_done(&instr_stat, filename, start);
+	errno = save_errno;
+	return ret;
+}
+
+static bytea *read_binary_file_impl(const char *filename, int64 seek_offset,
+									int64 bytes_to_read, bool missing_ok);
+
 static bytea *
 read_binary_file(const char *filename, int64 seek_offset, int64 bytes_to_read,
 				 bool missing_ok)
+{
+	instr_time	start;
+	bytea	   *result;
+
+	if (timing_initialized)
+		INSTR_TIME_SET_CURRENT(start);
+	result = read_binary_file_impl(filename, seek_offset, bytes_to_read,
+								   missing_ok);
+	instr_file_done(&instr_read, filename, start);
+	return result;
+}
+
+static bytea *
+read_binary_file_impl(const char *filename, int64 seek_offset, int64 bytes_to_read,
+					  bool missing_ok)
 {
 	bytea	   *buf;
 	size_t		nbytes = 0;
@@ -427,7 +499,7 @@ pg_stat_file(PG_FUNCTION_ARGS)
 
 	filename = convert_and_check_filename(filename_t);
 
-	if (stat(filename, &fst) < 0)
+	if (instr_stat_file(filename, &fst) < 0)
 	{
 		if (missing_ok && errno == ENOENT)
 			PG_RETURN_NULL();
@@ -504,6 +576,7 @@ pg_ls_dir(PG_FUNCTION_ARGS)
 	bool		include_dot_dirs = false;
 	DIR		   *dirdesc;
 	struct dirent *de;
+	instr_time	ls_start;
 
 	location = convert_and_check_filename(PG_GETARG_TEXT_PP(0));
 
@@ -518,6 +591,8 @@ pg_ls_dir(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
 
+	if (timing_initialized)
+		INSTR_TIME_SET_CURRENT(ls_start);
 	dirdesc = AllocateDir(location);
 	if (!dirdesc)
 	{
@@ -545,6 +620,7 @@ pg_ls_dir(PG_FUNCTION_ARGS)
 	}
 
 	FreeDir(dirdesc);
+	instr_file_done(&instr_ls, location, ls_start);
 	return (Datum) 0;
 }
 
