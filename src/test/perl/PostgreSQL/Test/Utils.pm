@@ -434,9 +434,63 @@ sub system_or_bail
 
 =pod
 
+=item run_capture(@cmd)
+
+Run the given command via C<IPC::Run::run()>, with the same arguments and
+return value.
+
+On Windows, output redirected into a scalar with C<< '>' >> or C<< '2>' >> is
+collected via a regular temporary file.  IPC::Run would use a temporary file
+opened with FILE_FLAG_WRITE_THROUGH, making each write of the child
+synchronous, which makes commands that do many small writes (like stderr
+output, which is unbuffered) very slow.
+
+=cut
+
+sub run_capture
+{
+	my @args = @_;
+	my @captures;
+
+	if ($Config{osname} eq 'MSWin32')
+	{
+		for my $i (0 .. $#args - 1)
+		{
+			next
+			  unless !ref($args[$i])
+			  && ($args[$i] eq '>' || $args[$i] eq '2>')
+			  && ref($args[ $i + 1 ]) eq 'SCALAR';
+
+			my $file = File::Temp->new();
+			push @captures, [ $args[ $i + 1 ], $file ];
+			$args[ $i + 1 ] = $file->filename;
+		}
+	}
+
+	return IPC::Run::run(@args) unless @captures;
+
+	my $result = eval { IPC::Run::run(@args) };
+	my ($exception, $status) = ($@, $?);
+
+	for my $capture (@captures)
+	{
+		my ($ref, $file) = @$capture;
+
+		# IPC::Run converts line endings, unless in binmode
+		$$ref = slurp_file($file->filename);
+		$$ref =~ s/\r\n/\n/g;
+	}
+
+	die $exception if $exception;
+	$? = $status;
+	return $result;
+}
+
+=pod
+
 =item run_log(@cmd)
 
-Run the given command via C<IPC::Run::run()>, noting it in the log.
+Run the given command via C<run_capture()>, noting it in the log.
 The return value from the command is passed through.
 
 =cut
@@ -444,7 +498,7 @@ The return value from the command is passed through.
 sub run_log
 {
 	print("# Running: " . join(" ", @{ $_[0] }) . "\n");
-	return IPC::Run::run(@_);
+	return run_capture(@_);
 }
 
 =pod
@@ -461,7 +515,7 @@ sub run_command
 {
 	my ($cmd) = @_;
 	my ($stdout, $stderr);
-	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	my $result = run_capture $cmd, '>' => \$stdout, '2>' => \$stderr;
 	chomp($stdout);
 	chomp($stderr);
 	return ($stdout, $stderr);
@@ -814,7 +868,7 @@ sub scan_server_header
 	my ($header_path, $regexp) = @_;
 
 	my ($stdout, $stderr);
-	my $result = IPC::Run::run [ 'pg_config', '--includedir-server' ],
+	my $result = run_capture [ 'pg_config', '--includedir-server' ],
 	  '>' => \$stdout,
 	  '2>' => \$stderr
 	  or croak "could not execute pg_config";
@@ -853,7 +907,7 @@ sub check_pg_config
 {
 	my ($regexp) = @_;
 	my ($stdout, $stderr);
-	my $result = IPC::Run::run [ 'pg_config', '--includedir' ],
+	my $result = run_capture [ 'pg_config', '--includedir' ],
 	  '>' => \$stdout,
 	  '2>' => \$stderr
 	  or croak "could not execute pg_config";
@@ -1023,7 +1077,7 @@ sub command_ok
 	my ($cmd, $test_name) = @_;
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
-	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	my $result = run_capture $cmd, '>' => \$stdout, '2>' => \$stderr;
 	ok($result, $test_name) or do
 	{
 		diag("---------- command failed ----------");
@@ -1046,7 +1100,7 @@ sub command_fails
 	my ($cmd, $test_name) = @_;
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
-	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	my $result = run_capture $cmd, '>' => \$stdout, '2>' => \$stderr;
 	ok(!$result, $test_name) or do
 	{
 		diag("-- command succeeded unexpectedly --");
@@ -1096,7 +1150,7 @@ sub program_help_ok
 	my ($cmd) = @_;
 	my ($stdout, $stderr);
 	print("# Running: $cmd --help\n");
-	my $result = IPC::Run::run [ $cmd, '--help' ],
+	my $result = run_capture [ $cmd, '--help' ],
 	  '>' => \$stdout,
 	  '2>' => \$stderr;
 	ok($result, "$cmd --help exit code 0");
@@ -1128,7 +1182,7 @@ sub program_version_ok
 	my ($cmd) = @_;
 	my ($stdout, $stderr);
 	print("# Running: $cmd --version\n");
-	my $result = IPC::Run::run [ $cmd, '--version' ],
+	my $result = run_capture [ $cmd, '--version' ],
 	  '>' => \$stdout,
 	  '2>' => \$stderr;
 	ok($result, "$cmd --version exit code 0");
@@ -1152,7 +1206,7 @@ sub program_options_handling_ok
 	my ($cmd) = @_;
 	my ($stdout, $stderr);
 	print("# Running: $cmd --not-a-valid-option\n");
-	my $result = IPC::Run::run [ $cmd, '--not-a-valid-option' ],
+	my $result = run_capture [ $cmd, '--not-a-valid-option' ],
 	  '>' => \$stdout,
 	  '2>' => \$stderr;
 	ok(!$result, "$cmd with invalid option nonzero exit code");
@@ -1175,7 +1229,7 @@ sub command_like
 	my ($cmd, $expected_stdout, $test_name) = @_;
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
-	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	my $result = run_capture $cmd, '>' => \$stdout, '2>' => \$stderr;
 	ok($result, "$test_name: exit code 0");
 	is($stderr, '', "$test_name: no stderr");
 	like($stdout, $expected_stdout, "$test_name: matches");
@@ -1228,7 +1282,7 @@ sub command_fails_like
 	my ($cmd, $expected_stderr, $test_name) = @_;
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
-	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	my $result = run_capture $cmd, '>' => \$stdout, '2>' => \$stderr;
 	ok(!$result, "$test_name: exit code not 0");
 	like($stderr, $expected_stderr, "$test_name: matches");
 	return;
@@ -1249,7 +1303,7 @@ sub command_ok_or_fails_like
 	my ($cmd, $expected_stdout, $expected_stderr, $test_name) = @_;
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
-	my $result = IPC::Run::run $cmd, '>' => \$stdout, '2>' => \$stderr;
+	my $result = run_capture $cmd, '>' => \$stdout, '2>' => \$stderr;
 	if (!$result)
 	{
 		like($stdout, $expected_stdout, "$test_name: stdout matches");
@@ -1290,7 +1344,7 @@ sub command_checks_all
 	# run command
 	my ($stdout, $stderr);
 	print("# Running: " . join(" ", @{$cmd}) . "\n");
-	IPC::Run::run($cmd, '>' => \$stdout, '2>' => \$stderr);
+	run_capture($cmd, '>' => \$stdout, '2>' => \$stderr);
 
 	# See http://perldoc.perl.org/perlvar.html#%24CHILD_ERROR
 	my $ret = $?;

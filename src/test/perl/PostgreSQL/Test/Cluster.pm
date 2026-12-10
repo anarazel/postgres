@@ -505,7 +505,8 @@ sub config_data
 
 	my ($stdout, $stderr);
 	my $result =
-	  IPC::Run::run [ $self->installed_command('pg_config'), @options ],
+	  PostgreSQL::Test::Utils::run_capture [
+		$self->installed_command('pg_config'), @options ],
 	  '>', \$stdout, '2>', \$stderr
 	  or croak "could not execute pg_config";
 	# standardize line endings
@@ -2389,7 +2390,7 @@ sub psql
 			push @ipcrun_opts, '2>' => $stderr if defined $stderr;
 			push @ipcrun_opts, $timeout if defined $timeout;
 
-			IPC::Run::run @ipcrun_opts;
+			PostgreSQL::Test::Utils::run_capture(@ipcrun_opts);
 			$ret = $?;
 		};
 		my $exc_save = $@;
@@ -2901,7 +2902,7 @@ sub poll_query_until
 
 	while ($attempts < $max_attempts)
 	{
-		my $result = IPC::Run::run $cmd,
+		my $result = PostgreSQL::Test::Utils::run_capture $cmd,
 		  '<' => \$query,
 		  '>' => \$stdout,
 		  '2>' => \$stderr;
@@ -3925,7 +3926,11 @@ sub pg_recvlogical_upto
 	{
 		local $@;
 		eval {
-			IPC::Run::run(\@cmd, '>' => \$stdout, '2>' => \$stderr, $timeout);
+			PostgreSQL::Test::Utils::run_capture(
+				\@cmd,
+				'>' => \$stdout,
+				'2>' => \$stderr,
+				$timeout);
 			$ret = $?;
 		};
 		my $exc_save = $@;
