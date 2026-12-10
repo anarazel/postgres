@@ -231,6 +231,14 @@ jobs:
         name: sysinfo
         run: |
           echo "Number of cores: " $(nproc || sysctl hw.physicalcpu hw.logicalcpu)
+          if [ "$(uname)" = Darwin ]; then
+            echo "CPU: $(sysctl -n machdep.cpu.brand_string)"
+          elif command -v lscpu > /dev/null; then
+            echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
+          else
+            # msys doesn't have lscpu
+            echo "CPU: $(sed -n '/^model name/{s/.*: //p;q}' /proc/cpuinfo)"
+          fi
 
           echo "id: $(id)"
           echo "uname: $(uname -a)"
@@ -995,6 +1003,8 @@ jobs:
       - name: Sysinfo
         run: |
           echo Number of logical processors: %NUMBER_OF_PROCESSORS%
+          echo CPU:
+          pwsh -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
 
           echo codepage:
           chcp
