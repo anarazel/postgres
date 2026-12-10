@@ -44,6 +44,37 @@
 #endif
 
 #if defined(WIN32) || defined(__CYGWIN__)
+/*
+ * XXX instrumentation: report retry loops, which are silent for the first
+ * few seconds otherwise.
+ */
+static void
+instr_retry(const char *what, const char *path, unsigned long err, int loops,
+			bool done)
+{
+	int			save_errno = errno;
+	DWORD		save_lasterror = GetLastError();
+
+#ifndef FRONTEND
+	if (done)
+		elog(LOG, "instr: %s(\"%s\") finished after %d retries, error %lu",
+			 what, path, loops, err);
+	else
+		elog(LOG, "instr: %s(\"%s\") retrying, error %lu", what, path, err);
+#else
+	if (done)
+		fprintf(stderr, "instr: %s(\"%s\") finished after %d retries, error %lu\n",
+				what, path, loops, err);
+	else
+		fprintf(stderr, "instr: %s(\"%s\") retrying, error %lu\n", what, path, err);
+#endif
+
+	SetLastError(save_lasterror);
+	errno = save_errno;
+}
+#endif
+
+#if defined(WIN32) || defined(__CYGWIN__)
 
 /*
  *	pgrename
@@ -88,10 +119,17 @@ pgrename(const char *from, const char *to)
 			return -1;
 #endif
 
+		if (loops == 0)
+			instr_retry("rename", from, (unsigned long) errno, loops, false);
 		if (++loops > 100)		/* time out after 10 sec */
+		{
+			instr_retry("rename", from, (unsigned long) errno, loops, true);
 			return -1;
+		}
 		pg_usleep(100000);		/* us */
 	}
+	if (loops > 0)
+		instr_retry("rename", from, 0, loops, true);
 	return 0;
 }
 
@@ -170,11 +208,22 @@ pgunlink(const char *path)
 	while ((is_lnk ? rmdir(path) : unlink(path)) < 0)
 	{
 		if (errno != EACCES)
+		{
+			if (loops > 0)
+				instr_retry("unlink", path, (unsigned long) errno, loops, true);
 			return -1;
+		}
+		if (loops == 0)
+			instr_retry("unlink", path, (unsigned long) errno, loops, false);
 		if (++loops > 100)		/* time out after 10 sec */
+		{
+			instr_retry("unlink", path, (unsigned long) errno, loops, true);
 			return -1;
+		}
 		pg_usleep(100000);		/* us */
 	}
+	if (loops > 0)
+		instr_retry("unlink", path, 0, loops, true);
 	return 0;
 }
 
