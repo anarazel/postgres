@@ -358,6 +358,22 @@ jobs:
             127.0.0.3 pg-loadbalancetest
           EOF
 
+      - &linux_install_psutil_step
+        name: Install psutil
+        run: |
+          python3 -c 'import psutil' 2>/dev/null ||
+            python3 -m pip install --break-system-packages psutil ||
+            (apt-get update && apt-get install -y python3-psutil)
+
+      # Record the system-wide resource usage while building and testing,
+      # for the summary of the run.
+      - &resmon_start_step
+        name: Start resource monitor
+        id: resmon
+        background: true
+        continue-on-error: true
+        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop
+
       # By using a shell that includes su, the run commands themselves get
       # simpler. As there are quite a few commands that need to use su...
       - name: Configure
@@ -428,6 +444,28 @@ jobs:
           echo ::endgroup::
 
           meson test ${{env.MTEST_ARGS}} --no-suite setup ${{env.MTEST_TARGET}}
+
+      - &resmon_stop_step
+        name: Stop resource monitor
+        if: ${{ always() }}
+        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} src/tools/ci/resmon.py stop resource-usage.stop
+
+      - wait: resmon
+
+      # Collect test results and resource usage for the summary of the run.
+      - &job_summary_step
+        name: Collect job summary
+        if: ${{ always() }}
+        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} src/tools/ci/gha_summary.py job --output ci-summary --job-index ${{ strategy.job-index }}
+
+      - &upload_job_summary_step
+        name: Upload job summary
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: summary-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-summary/
+          if-no-files-found: ignore
 
       - &linux_collect_cores_step
         name: Core backtraces
@@ -520,6 +558,8 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *linux_install_psutil_step
+      - *resmon_start_step
 
       - name: Configure
         shell: *su_postgres_shell
@@ -545,6 +585,11 @@ jobs:
         run: |
           ulimit -c unlimited
           make -s ${CHECK} ${CHECKFLAGS} -j$(nproc)
+
+      - *resmon_stop_step
+      - wait: resmon
+      - *job_summary_step
+      - *upload_job_summary_step
 
       - *linux_collect_cores_step
       - *upload_logs_step
@@ -595,6 +640,8 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *linux_install_psutil_step
+      - *resmon_start_step
 
       - name: Configure
         shell: *su_postgres_shell
@@ -648,9 +695,14 @@ jobs:
           build/tmp_install/usr/local/pgsql/bin/pg_ctl -c -o '-c fsync=off' -D build/runningcheck -l build/testrun/runningcheck.log start
 
           # Run the tests supporting running against an already running
-          meson test ${{env.MTEST_ARGS}} --setup running
+          meson test ${{env.MTEST_ARGS}} --logbase running --setup running
 
           build/tmp_install/usr/local/pgsql/bin/pg_ctl -D build/runningcheck stop
+
+      - *resmon_stop_step
+      - wait: resmon
+      - *job_summary_step
+      - *upload_job_summary_step
 
       - *linux_collect_cores_step
       - *upload_logs_step
@@ -687,6 +739,8 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *linux_install_psutil_step
+      - *resmon_start_step
 
       - name: Configure
         shell: *su_postgres_shell
@@ -708,6 +762,11 @@ jobs:
       - name: Test world
         shell: *su_postgres_shell
         run: *meson_test_world_cmd
+
+      - *resmon_stop_step
+      - wait: resmon
+      - *job_summary_step
+      - *upload_job_summary_step
 
       - *linux_collect_cores_step
       - *upload_logs_step
@@ -761,6 +820,14 @@ jobs:
     steps:
       - *nix_sysinfo_step
       - *checkout_step
+
+      # The resource monitor needs psutil.  Install it into the runner's own
+      # python, to start monitoring before installing the dependencies.
+      - &pip_install_psutil_step
+        name: Install psutil
+        continue-on-error: true
+        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} -m pip install --disable-pip-version-check ${{ case(runner.os == 'macOS', '--break-system-packages', '') }} psutil
+      - *resmon_start_step
 
       - name: Setup core files
         run: |
@@ -852,6 +919,11 @@ jobs:
           ADDITIONAL_SETUP: ulimit -n 1024
         run: *meson_test_world_cmd
 
+      - *resmon_stop_step
+      - wait: resmon
+      - *job_summary_step
+      - *upload_job_summary_step
+
       - name: Core backtraces
         if: failure() && !cancelled()
         run: src/tools/ci/cores_backtrace.sh macos "$HOME/cores"
@@ -917,6 +989,8 @@ jobs:
           }
 
       - *checkout_step
+      - *pip_install_psutil_step
+      - *resmon_start_step
 
       - name: Sysinfo
         run: |
@@ -1074,6 +1148,11 @@ jobs:
             call "%VCVARSALL%" x64
         run: *meson_test_world_cmd
 
+      - *resmon_stop_step
+      - wait: resmon
+      - *job_summary_step
+      - *upload_job_summary_step
+
       - *upload_logs_step
 
 
@@ -1111,6 +1190,20 @@ jobs:
       - *windows_disable_defender_step
       - *window_setup_hosts_step
       - *checkout_step
+
+      # The msys2 shell isn't available before MSYS2 is installed.  Don't use
+      # Git's bash either, MSYS2's runtime upgrade kills processes using an
+      # msys runtime, including Git's bash.
+      - name: Install psutil
+        continue-on-error: true
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check psutil
+      - name: Start resource monitor
+        id: resmon
+        background: true
+        continue-on-error: true
+        shell: pwsh
+        run: python src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop
 
       # The pre-existing msys install is on C:\, often a rather slow system
       # disk, whereas the workspace is often on a faster, ephemeral disk.
@@ -1187,6 +1280,11 @@ jobs:
       - name: Test world
         run: *meson_test_world_cmd
 
+      - *resmon_stop_step
+      - wait: resmon
+      - *job_summary_step
+      - *upload_job_summary_step
+
       - *upload_logs_step
 
 
@@ -1232,6 +1330,8 @@ jobs:
       - *checkout_step
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
+      - *linux_install_psutil_step
+      - *resmon_start_step
 
       # Share the runner's CPUs between the seven parallel builds below,
       # rather than letting each ninja invocation use all of them.
@@ -1349,6 +1449,81 @@ jobs:
               ninja -C "$BUILD_DIR" --quiet -j "$NINJA_JOBS" -k 0 \
                 headerscheck cpluspluscheck
 
+      - *resmon_stop_step
+      - wait: resmon
+      - *job_summary_step
+      - *upload_job_summary_step
+
       - *ccache_decide_save_step
       - *ccache_save_step
       - *upload_logs_step
+
+
+  # Job: Summary
+  #
+  # Summarizes the whole run: the time each job spent setting up, building
+  # and testing, the first failure, and the resource usage the jobs recorded.
+  # The result is shown on the run's summary page.
+  summary:
+    name: Summary
+    needs: [setup, sanity-check, linux-autoconf, linux-meson-32,
+            linux-meson-64, macos, windows-vs, windows-mingw,
+            compiler-warnings]
+    if: ${{ !cancelled() && needs.setup.result == 'success' }}
+    runs-on: ${{ needs.setup.outputs.runs_on_linux }}
+    timeout-minutes: 10
+    permissions:
+      # to read the job and step timings
+      actions: read
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: src/tools/ci
+
+      - name: Download job summaries
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: summary-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: job-summaries
+
+      - name: Install matplotlib
+        continue-on-error: true
+        run: |
+          python3 -c 'import matplotlib' 2>/dev/null ||
+            python3 -m pip install --break-system-packages matplotlib
+
+      - name: Summarize
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 src/tools/ci/gha_summary.py run --artifacts job-summaries --output run-summary
+
+      # The HTML version of the summary embeds all plots, so it can be viewed
+      # directly from the list of artifacts.
+      - name: Upload HTML summary
+        id: upload-html
+        if: ${{ hashFiles('run-summary/summary.html') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: run-summary/summary.html
+          archive: false
+
+      - name: Link HTML summary
+        if: ${{ steps.upload-html.outputs.artifact-url != '' }}
+        run: |
+          echo "[Summary with resource usage plots and test runtimes](${{ steps.upload-html.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
+
+      # Combine the summaries of each job into one artifact, to not clutter
+      # the run's list of artifacts.  The summary of the run itself is not
+      # included, summary.html contains all of it, and the merge might not see
+      # an artifact uploaded just before.
+      - name: Merge summaries
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact/merge@v7
+        with:
+          name: ci-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: summary-*-${{ github.run_id }}-${{ github.run_attempt }}
+          separate-directories: true
+          delete-merged: true
