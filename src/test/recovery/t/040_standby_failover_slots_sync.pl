@@ -29,8 +29,10 @@ max_prepared_transactions = 1
 });
 $publisher->start;
 
-$publisher->safe_psql('postgres',
-	"CREATE PUBLICATION regress_mypub FOR ALL TABLES;");
+# Session on the primary for the whole test, which doesn't restart it.
+my $primary_psql = $publisher->background_psql('postgres');
+
+$primary_psql->query("CREATE PUBLICATION regress_mypub FOR ALL TABLES;");
 
 my $publisher_connstr = $publisher->connstr . ' dbname=postgres';
 
@@ -42,8 +44,8 @@ $subscriber1->start;
 
 # Capture the time before the logical failover slot is created on the
 # primary. We later call this publisher as primary anyway.
-my $slot_creation_time_on_primary = $publisher->safe_psql(
-	'postgres', qq[
+my $slot_creation_time_on_primary = $primary_psql->query(
+	qq[
     SELECT current_timestamp;
 ]);
 
@@ -53,8 +55,7 @@ $subscriber1->safe_psql('postgres',
 );
 
 # Confirm that the failover flag on the slot is turned on
-is( $publisher->safe_psql(
-		'postgres',
+is( $primary_psql->query(
 		q{SELECT failover from pg_replication_slots WHERE slot_name = 'lsub1_slot';}
 	),
 	"t",
@@ -70,8 +71,7 @@ $subscriber1->safe_psql('postgres',
 	"ALTER SUBSCRIPTION regress_mysub1 SET (failover = false)");
 
 # Confirm that the failover flag on the slot has now been turned off
-is( $publisher->safe_psql(
-		'postgres',
+is( $primary_psql->query(
 		q{SELECT failover from pg_replication_slots WHERE slot_name = 'lsub1_slot';}
 	),
 	"f",
@@ -82,8 +82,7 @@ $subscriber1->safe_psql('postgres',
 	"ALTER SUBSCRIPTION regress_mysub1 SET (failover = true)");
 
 # Confirm that the failover flag on the slot has now been turned on
-is( $publisher->safe_psql(
-		'postgres',
+is( $primary_psql->query(
 		q{SELECT failover from pg_replication_slots WHERE slot_name = 'lsub1_slot';}
 	),
 	"t",
@@ -191,7 +190,7 @@ my $inactive_since_on_primary =
 
 # Wait for the standby to catch up so that the standby is not lagging behind
 # the failover slots.
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 
 # Synchronize the primary server slots to the standby.
 $standby1->safe_psql('postgres', "SELECT pg_sync_replication_slots();");
@@ -248,7 +247,7 @@ $standby1->reload;
 # Generate some activity and switch WAL file on the primary
 $primary->advance_wal(1);
 $primary->psql('postgres', "CHECKPOINT");
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 
 # Request a checkpoint on the standby to trigger the WAL file(s) removal
 $standby1->safe_psql('postgres', "CHECKPOINT");
@@ -266,15 +265,15 @@ $standby1->append_conf('postgresql.conf', 'max_slot_wal_keep_size = -1');
 $standby1->reload;
 
 # Capture the time before the logical failover slot is created on the primary.
-$slot_creation_time_on_primary = $publisher->safe_psql(
-	'postgres', qq[
+$slot_creation_time_on_primary = $primary_psql->query(
+	qq[
     SELECT current_timestamp;
 ]);
 
 # To ensure that restart_lsn has moved to a recent WAL position, we re-create
 # the lsub1_slot.
-$primary->safe_psql(
-	'postgres', qq[
+$primary_psql->query(
+	qq[
 	SELECT pg_drop_replication_slot('lsub1_slot');
 	SELECT pg_create_logical_replication_slot('lsub1_slot', 'pgoutput', false, false, true);
 ]);
@@ -287,7 +286,7 @@ $inactive_since_on_primary =
 
 # Wait for the standby to catch up so that the standby is not lagging behind
 # the failover slots.
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 
 my $log_offset = -s $standby1->logfile;
 
@@ -422,13 +421,13 @@ $cascading_standby->stop;
 # received from the primary.
 ##################################################
 
-$primary->safe_psql('postgres',
+$primary_psql->query(
 	"SELECT pg_create_logical_replication_slot('snap_test_slot', 'test_decoding', false, false, true);"
 );
 
 # Wait for the standby to catch up so that the standby is not lagging behind
 # the failover slots.
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 
 $standby1->safe_psql('postgres', "SELECT pg_sync_replication_slots();");
 
@@ -438,8 +437,8 @@ $standby1->safe_psql('postgres', "SELECT pg_sync_replication_slots();");
 # only move to a position before that transaction. Hence, the second
 # xl_running_xacts log is needed, the decoding for which allows the restart_lsn
 # to advance to the last serialized snapshot's position (the first log).
-$primary->safe_psql(
-	'postgres', qq(
+$primary_psql->query(
+	qq(
 		BEGIN;
 		SELECT txid_current();
 		SELECT pg_log_standby_snapshot();
@@ -455,22 +454,22 @@ $primary->safe_psql(
 # written by the bgwriter, which could cause the position to be advanced to an
 # unexpected point, but that would be a rare scenario and doesn't affect the
 # test results.
-$primary->safe_psql('postgres',
+$primary_psql->query(
 	"SELECT pg_replication_slot_advance('snap_test_slot', pg_current_wal_lsn());"
 );
 
 # Wait for the standby to catch up so that the standby is not lagging behind
 # the failover slots.
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 
 # Log a message that will be consumed on the standby after promotion using the
 # synced slot. See the test where we promote standby (Promote the standby1 to
 # primary.)
-$primary->safe_psql('postgres',
+$primary_psql->query(
 	"SELECT pg_logical_emit_message(false, 'test', 'test');");
 
 # Get the confirmed_flush_lsn for the logical slot snap_test_slot on the primary
-my $confirmed_flush_lsn = $primary->safe_psql('postgres',
+my $confirmed_flush_lsn = $primary_psql->query(
 	"SELECT confirmed_flush_lsn from pg_replication_slots WHERE slot_name = 'snap_test_slot';"
 );
 
@@ -489,7 +488,7 @@ ok( $standby1->poll_query_until(
 ##################################################
 
 $primary->psql('postgres', "CREATE DATABASE slotsync_test_db");
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 
 $standby1->stop;
 
@@ -583,8 +582,8 @@ $standby1->wait_for_log(qr/slot sync worker started/, $log_offset);
 ##################################################
 
 # Insert data on the primary
-$primary->safe_psql(
-	'postgres', qq[
+$primary_psql->query(
+	qq[
 	CREATE TABLE tab_int (a int PRIMARY KEY);
 	INSERT INTO tab_int SELECT generate_series(1, 10);
 ]);
@@ -604,13 +603,12 @@ $subscriber1->safe_psql('postgres',
 	"ALTER SUBSCRIPTION regress_mysub1 DISABLE");
 
 # Wait for the replication slot to become inactive on the publisher
-$primary->poll_query_until(
-	'postgres',
+$primary_psql->poll_query_until(
 	"SELECT COUNT(*) FROM pg_catalog.pg_replication_slots WHERE slot_name = 'lsub1_slot' AND active='f'",
 	1);
 
 # Get the confirmed_flush_lsn for the logical slot lsub1_slot on the primary
-my $primary_flush_lsn = $primary->safe_psql('postgres',
+my $primary_flush_lsn = $primary_psql->query(
 	"SELECT confirmed_flush_lsn from pg_replication_slots WHERE slot_name = 'lsub1_slot';"
 );
 
@@ -659,7 +657,7 @@ $standby2->append_conf(
 primary_slot_name = 'sb2_slot'
 ));
 $standby2->start;
-$primary->wait_for_replay_catchup($standby2);
+$primary->wait_for_replay_catchup($standby2, undef, session => $primary_psql);
 
 # Configure primary to disallow any logical slots that have enabled failover
 # from getting ahead of the specified physical replication slot (sb1_slot).
@@ -694,11 +692,11 @@ $standby1->stop;
 
 # Create some data on the primary
 my $primary_row_count = 20;
-$primary->safe_psql('postgres',
+$primary_psql->query(
 	"INSERT INTO tab_int SELECT generate_series(11, $primary_row_count);");
 
 # Wait until the standby2 that's still running gets the data from the primary
-$primary->wait_for_replay_catchup($standby2);
+$primary->wait_for_replay_catchup($standby2, undef, session => $primary_psql);
 $result = $standby2->safe_psql('postgres',
 	"SELECT count(*) = $primary_row_count FROM tab_int;");
 is($result, 't', "standby2 gets data from primary");
@@ -706,7 +704,8 @@ is($result, 't', "standby2 gets data from primary");
 # Wait for regress_mysub2 to get the data from the primary. This subscription
 # was not enabled for failover so it gets the data without waiting for any
 # standbys.
-$primary->wait_for_catchup('regress_mysub2');
+$primary->wait_for_catchup('regress_mysub2', undef, undef,
+	session => $primary_psql);
 $result = $subscriber2->safe_psql('postgres',
 	"SELECT count(*) = $primary_row_count FROM tab_int;");
 is($result, 't', "subscriber2 gets data from primary");
@@ -730,7 +729,7 @@ is($result, 't',
 # Start the standby specified in synchronized_standby_slots (sb1_slot aka standby1) and
 # wait for it to catch up with the primary.
 $standby1->start;
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 $result = $standby1->safe_psql('postgres',
 	"SELECT count(*) = $primary_row_count FROM tab_int;");
 is($result, 't', "standby1 gets data from primary");
@@ -740,7 +739,8 @@ is($result, 't', "standby1 gets data from primary");
 # (i.e. regress_mysub1). While the standby was down, regress_mysub1 didn't
 # receive any data from the primary. i.e. the primary didn't allow it to go
 # ahead of standby.
-$primary->wait_for_catchup('regress_mysub1');
+$primary->wait_for_catchup('regress_mysub1', undef, undef,
+	session => $primary_psql);
 $result = $subscriber1->safe_psql('postgres',
 	"SELECT count(*) = $primary_row_count FROM tab_int;");
 is($result, 't',
@@ -756,8 +756,9 @@ is($result, 't',
 # that the logical replication slot won't receive changes until the standby
 # slot's restart_lsn is advanced or the slot is removed from the
 # synchronized_standby_slots list.
-$primary->safe_psql('postgres', "TRUNCATE tab_int;");
-$primary->wait_for_catchup('regress_mysub1');
+$primary_psql->query("TRUNCATE tab_int;");
+$primary->wait_for_catchup('regress_mysub1', undef, undef,
+	session => $primary_psql);
 $standby1->stop;
 
 # Disable the regress_mysub1 to prevent the logical walsender from generating
@@ -766,13 +767,12 @@ $subscriber1->safe_psql('postgres',
 	"ALTER SUBSCRIPTION regress_mysub1 DISABLE");
 
 # Wait for the replication slot to become inactive on the publisher
-$primary->poll_query_until(
-	'postgres',
+$primary_psql->poll_query_until(
 	"SELECT COUNT(*) FROM pg_catalog.pg_replication_slots WHERE slot_name = 'lsub1_slot' AND active = 'f'",
 	1);
 
 # Create a logical 'test_decoding' replication slot with failover enabled
-$primary->safe_psql('postgres',
+$primary_psql->query(
 	"SELECT pg_create_logical_replication_slot('test_slot', 'test_decoding', false, false, true);"
 );
 
@@ -806,8 +806,7 @@ $primary->reload;
 # stopped.
 $back_q->quit;
 
-$primary->safe_psql('postgres',
-	"SELECT pg_drop_replication_slot('test_slot');");
+$primary_psql->query("SELECT pg_drop_replication_slot('test_slot');");
 
 # Add the physical slot (sb1_slot) back to the synchronized_standby_slots for further
 # tests.
@@ -828,7 +827,7 @@ $offset = -s $primary->logfile;
 
 # Create some data on the primary
 $primary_row_count = 10;
-$primary->safe_psql('postgres',
+$primary_psql->query(
 	"INSERT INTO tab_int SELECT generate_series(1, $primary_row_count);");
 
 # Wait until the primary server logs a warning indicating that it is waiting
@@ -851,7 +850,8 @@ $primary->reload;
 
 # Since there are no slots in synchronized_standby_slots, the primary server should now
 # send the decoded changes to the subscription.
-$primary->wait_for_catchup('regress_mysub1');
+$primary->wait_for_catchup('regress_mysub1', undef, undef,
+	session => $primary_psql);
 $result = $subscriber1->safe_psql('postgres',
 	"SELECT count(*) = $primary_row_count FROM tab_int;");
 is($result, 't',
@@ -874,23 +874,23 @@ $primary->reload;
 $standby1->start;
 
 # Prepare a transaction
-$primary->safe_psql(
-	'postgres', qq[
+$primary_psql->query(
+	qq[
 	BEGIN;
 	INSERT INTO tab_int values(0);
 	PREPARE TRANSACTION 'test_twophase_slotsync';
 ]);
 
-$primary->wait_for_replay_catchup($standby1);
-$primary->wait_for_catchup('regress_mysub1');
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
+$primary->wait_for_catchup('regress_mysub1', undef, undef,
+	session => $primary_psql);
 
 # Disable the subscription to allow changing the two_phase option.
 $subscriber1->safe_psql('postgres',
 	"ALTER SUBSCRIPTION regress_mysub1 DISABLE");
 
 # Wait for the replication slot to become inactive on the publisher
-$primary->poll_query_until(
-	'postgres',
+$primary_psql->poll_query_until(
 	"SELECT COUNT(*) FROM pg_catalog.pg_replication_slots WHERE slot_name = 'lsub1_slot' AND active='f'",
 	1);
 
@@ -901,9 +901,10 @@ $subscriber1->safe_psql(
 	ALTER SUBSCRIPTION regress_mysub1 ENABLE;
 ]);
 
-$primary->wait_for_catchup('regress_mysub1');
+$primary->wait_for_catchup('regress_mysub1', undef, undef,
+	session => $primary_psql);
 
-my $two_phase_at = $primary->safe_psql('postgres',
+my $two_phase_at = $primary_psql->query(
 	"SELECT two_phase_at from pg_replication_slots WHERE slot_name = 'lsub1_slot';"
 );
 
@@ -930,7 +931,7 @@ is($result, 't',
 #    primary.
 # d) changes can be consumed from the synced slot 'snap_test_slot'
 ##################################################
-$primary->wait_for_replay_catchup($standby1);
+$primary->wait_for_replay_catchup($standby1, undef, session => $primary_psql);
 
 # Capture the time before the standby is promoted
 my $promotion_time_on_primary = $standby1->safe_psql(
@@ -1018,8 +1019,7 @@ $primary->reload;
 
 # Verify that all slots have been removed except the one necessary for standby2,
 # which is needed for further testing.
-is( $primary->safe_psql(
-		'postgres',
+is( $primary_psql->query(
 		q{SELECT count(*) = 0 FROM pg_replication_slots WHERE slot_name != 'sb2_slot';}
 	),
 	"t",
@@ -1027,8 +1027,8 @@ is( $primary->safe_psql(
 );
 
 # Commit the pending prepared transaction
-$primary->safe_psql('postgres', "COMMIT PREPARED 'test_twophase_slotsync';");
-$primary->wait_for_replay_catchup($standby2);
+$primary_psql->query("COMMIT PREPARED 'test_twophase_slotsync';");
+$primary->wait_for_replay_catchup($standby2, undef, session => $primary_psql);
 
 ##################################################
 # Test that pg_sync_replication_slots() on the standby skips and retries
@@ -1046,10 +1046,10 @@ $subscriber1->safe_psql(
 );
 
 # Create some DDL on the primary so that the slot lags behind the standby
-$primary->safe_psql('postgres', "CREATE TABLE push_wal (a int);");
+$primary_psql->query("CREATE TABLE push_wal (a int);");
 
 # Make sure the DDL changes are synced to the standby
-$primary->wait_for_replay_catchup($standby2);
+$primary->wait_for_replay_catchup($standby2, undef, session => $primary_psql);
 
 $log_offset = -s $standby2->logfile;
 
@@ -1105,7 +1105,7 @@ $subscriber1->safe_psql('postgres',
 $subscriber1->wait_for_subscription_sync;
 
 # Create xl_running_xacts on the primary to speed up restart_lsn advancement.
-$primary->safe_psql('postgres', "SELECT pg_log_standby_snapshot();");
+$primary_psql->query("SELECT pg_log_standby_snapshot();");
 
 # Confirm from the log that the slot is sync-ready now.
 $standby2->wait_for_log(
@@ -1113,5 +1113,6 @@ $standby2->wait_for_log(
 	$log_offset);
 
 $h->quit;
+$primary_psql->quit;
 
 done_testing();
