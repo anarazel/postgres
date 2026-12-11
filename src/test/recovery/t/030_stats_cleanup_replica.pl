@@ -24,6 +24,12 @@ $node_standby->init_from_backup($node_primary, $backup_name,
 	has_streaming => 1);
 $node_standby->start;
 
+# Sessions on the standby, see standby_query(), and on the primary, which
+# isn't restarted.
+my %standby_psql;
+my $use_standby_sessions = 1;
+my $primary_psql = $node_primary->background_psql('postgres');
+
 
 ## Test that stats are cleaned up on standby after dropping table or function
 
@@ -38,7 +44,7 @@ drop_table_by_oid('postgres', $tableoid);
 drop_function_by_oid('postgres', $funcoid);
 
 $sect = 'post drop';
-$node_primary->wait_for_replay_catchup($node_standby);
+wait_for_standby();
 test_standby_func_tab_stats_status('postgres',
 	$dboid, $tableoid, $funcoid, 'f');
 
@@ -47,19 +53,19 @@ test_standby_func_tab_stats_status('postgres',
 
 $sect = "schema creation";
 
-$node_primary->safe_psql('postgres', "CREATE SCHEMA drop_schema_test1");
-$node_primary->wait_for_replay_catchup($node_standby);
+$primary_psql->query("CREATE SCHEMA drop_schema_test1");
+wait_for_standby();
 
 ($dboid, $tableoid, $funcoid) =
   populate_standby_stats('postgres', 'drop_schema_test1');
 
 test_standby_func_tab_stats_status('postgres',
 	$dboid, $tableoid, $funcoid, 't');
-$node_primary->safe_psql('postgres', "DROP SCHEMA drop_schema_test1 CASCADE");
+$primary_psql->query("DROP SCHEMA drop_schema_test1 CASCADE");
 
 $sect = "post schema drop";
 
-$node_primary->wait_for_replay_catchup($node_standby);
+wait_for_standby();
 
 # verify table and function stats removed from standby
 test_standby_func_tab_stats_status('postgres',
@@ -70,8 +76,8 @@ test_standby_func_tab_stats_status('postgres',
 
 $sect = "createdb";
 
-$node_primary->safe_psql('postgres', "CREATE DATABASE test");
-$node_primary->wait_for_replay_catchup($node_standby);
+$primary_psql->query("CREATE DATABASE test");
+wait_for_standby();
 
 ($dboid, $tableoid, $funcoid) = populate_standby_stats('test', 'public');
 
@@ -79,9 +85,10 @@ $node_primary->wait_for_replay_catchup($node_standby);
 test_standby_func_tab_stats_status('test', $dboid, $tableoid, $funcoid, 't');
 test_standby_db_stats_status('test', $dboid, 't');
 
-$node_primary->safe_psql('postgres', "DROP DATABASE test");
+close_standby_sessions();
+$primary_psql->query("DROP DATABASE test");
 $sect = "post dropdb";
-$node_primary->wait_for_replay_catchup($node_standby);
+wait_for_standby();
 
 # Test that the stats were cleaned up on standby
 # Note that this connects to 'postgres' but provides the dboid of dropped db
@@ -101,6 +108,9 @@ $sect = "pre restart";
 test_standby_func_tab_stats_status('postgres',
 	$dboid, $tableoid, $funcoid, 't');
 
+# Only a few queries remain, so stop using sessions.
+close_standby_sessions();
+$use_standby_sessions = 0;
 $node_standby->restart();
 
 $sect = "post non-immediate";
@@ -117,35 +127,77 @@ $sect = "post immediate restart";
 test_standby_func_tab_stats_status('postgres',
 	$dboid, $tableoid, $funcoid, 'f');
 
+$primary_psql->quit;
 
 done_testing();
 
+
+# Return the session on the standby in $connect_db, opening it if needed.
+sub standby_psql
+{
+	my ($connect_db) = @_;
+
+	$standby_psql{$connect_db} //=
+	  $node_standby->background_psql($connect_db);
+	return $standby_psql{$connect_db};
+}
+
+# Run $sql on the standby in $connect_db, in a session kept open until
+# close_standby_sessions(), rather than connecting for each query, unless
+# $use_standby_sessions is off.
+sub standby_query
+{
+	my ($connect_db, $sql) = @_;
+
+	return $node_standby->safe_psql($connect_db, $sql)
+	  if !$use_standby_sessions;
+
+	return standby_psql($connect_db)->query($sql);
+}
+
+# Wait for the standby to catch up, using sessions on both nodes.
+sub wait_for_standby
+{
+	$node_primary->wait_for_replay_catchup(
+		$node_standby, undef,
+		session => $primary_psql,
+		standby_session => standby_psql('postgres'));
+}
+
+# Close the sessions of standby_query(), before the standby is restarted or a
+# database is dropped.
+sub close_standby_sessions
+{
+	$_->quit foreach values %standby_psql;
+	%standby_psql = ();
+}
 
 sub populate_standby_stats
 {
 	my ($connect_db, $schema) = @_;
 
 	# create objects on primary
-	$node_primary->safe_psql($connect_db,
-		"CREATE TABLE $schema.drop_tab_test1 AS SELECT generate_series(1,100) AS a"
-	);
-	$node_primary->safe_psql($connect_db,
-		"CREATE FUNCTION $schema.drop_func_test1() RETURNS VOID AS 'select 2;' LANGUAGE SQL IMMUTABLE"
-	);
-	$node_primary->wait_for_replay_catchup($node_standby);
+	$node_primary->safe_psql(
+		$connect_db, qq[
+		CREATE TABLE $schema.drop_tab_test1 AS SELECT generate_series(1,100) AS a;
+		CREATE FUNCTION $schema.drop_func_test1() RETURNS VOID AS 'select 2;' LANGUAGE SQL IMMUTABLE;
+	]);
+	wait_for_standby();
 
 	# collect object oids
-	my $dboid = $node_standby->safe_psql($connect_db,
+	my $dboid = standby_query($connect_db,
 		"SELECT oid FROM pg_database WHERE datname = '$connect_db'");
-	my $tableoid = $node_standby->safe_psql($connect_db,
+	my $tableoid = standby_query($connect_db,
 		"SELECT '$schema.drop_tab_test1'::regclass::oid");
-	my $funcoid = $node_standby->safe_psql($connect_db,
+	my $funcoid = standby_query($connect_db,
 		"SELECT '$schema.drop_func_test1()'::regprocedure::oid");
 
-	# generate stats on standby
-	$node_standby->safe_psql($connect_db,
-		"SELECT * FROM $schema.drop_tab_test1");
-	$node_standby->safe_psql($connect_db, "SELECT $schema.drop_func_test1()");
+	# generate stats on standby, in a connection of their own
+	$node_standby->safe_psql(
+		$connect_db, qq[
+		SELECT * FROM $schema.drop_tab_test1;
+		SELECT $schema.drop_func_test1();
+	]);
 
 	return ($dboid, $tableoid, $funcoid);
 }
@@ -154,20 +206,18 @@ sub drop_function_by_oid
 {
 	my ($connect_db, $funcoid) = @_;
 
-	# Get function name from returned oid
-	my $func_name = $node_primary->safe_psql($connect_db,
-		"SELECT '$funcoid'::regprocedure");
-	$node_primary->safe_psql($connect_db, "DROP FUNCTION $func_name");
+	# Drop the function, getting its name from the oid
+	$node_primary->safe_psql($connect_db,
+		"SELECT 'DROP FUNCTION ' || '$funcoid'::regprocedure \\gexec");
 }
 
 sub drop_table_by_oid
 {
 	my ($connect_db, $tableoid) = @_;
 
-	# Get table name from returned oid
-	my $table_name =
-	  $node_primary->safe_psql($connect_db, "SELECT '$tableoid'::regclass");
-	$node_primary->safe_psql($connect_db, "DROP TABLE $table_name");
+	# Drop the table, getting its name from the oid
+	$node_primary->safe_psql($connect_db,
+		"SELECT 'DROP TABLE ' || '$tableoid'::regclass \\gexec");
 }
 
 sub test_standby_func_tab_stats_status
@@ -178,9 +228,9 @@ sub test_standby_func_tab_stats_status
 	my %expected = (rel => $present, func => $present);
 	my %stats;
 
-	$stats{rel} = $node_standby->safe_psql($connect_db,
+	$stats{rel} = standby_query($connect_db,
 		"SELECT pg_stat_have_stats('relation', $dboid, $tableoid)");
-	$stats{func} = $node_standby->safe_psql($connect_db,
+	$stats{func} = standby_query($connect_db,
 		"SELECT pg_stat_have_stats('function', $dboid, $funcoid)");
 
 	is_deeply(\%stats, \%expected, "$sect: standby stats as expected");
@@ -193,7 +243,7 @@ sub test_standby_db_stats_status
 	local $Test::Builder::Level = $Test::Builder::Level + 1;
 	my ($connect_db, $dboid, $present) = @_;
 
-	is( $node_standby->safe_psql(
+	is( standby_query(
 			$connect_db, "SELECT pg_stat_have_stats('database', $dboid, 0)"),
 		$present,
 		"$sect: standby db stats as expected");
