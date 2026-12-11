@@ -829,6 +829,11 @@ jobs:
       - *nix_sysinfo_step
       - *checkout_step
 
+      # Otherwise Spotlight indexes the files written while building and
+      # testing, which costs a few percent of the job's CPU time.
+      - name: Disable Spotlight indexing
+        run: sudo mdutil -a -i off
+
       # The resource monitor needs psutil.  Install it into the runner's own
       # python, to start monitoring before installing the dependencies.
       - &pip_install_psutil_step
