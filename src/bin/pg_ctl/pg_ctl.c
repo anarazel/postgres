@@ -69,7 +69,7 @@ typedef enum
 
 #define DEFAULT_WAIT	60
 
-#define WAITS_PER_SEC	10
+#define WAITS_PER_SEC	100
 StaticAssertDecl(USECS_PER_SEC % WAITS_PER_SEC == 0,
 				 "WAITS_PER_SEC must divide USECS_PER_SEC evenly");
 
