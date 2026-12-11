@@ -323,6 +323,11 @@ sub run_pg_rewind
 		chmod(0700, $node_primary->archive_dir) or die $!;
 		chmod(0700, $node_primary->data_dir . "/pg_wal") or die $!;
 
+		# The restore_command clones files on macOS, keeping their mode.
+		chmod(
+			$node_primary->group_access() ? 0640 : 0600,
+			grep { -f } glob($node_primary->archive_dir . "/*")) or die $!;
+
 		# Add appropriate restore_command to the target cluster
 		$node_primary->enable_restoring($node_primary, 0);
 
