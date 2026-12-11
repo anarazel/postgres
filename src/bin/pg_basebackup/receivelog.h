@@ -42,6 +42,11 @@ typedef struct StreamCtl
 
 	pgsocket	stop_socket;	/* if valid, watch for input on this socket
 								 * and check stream_stop() when there is any */
+#ifdef WIN32
+	HANDLE		stop_event;		/* if not NULL, also wait for this event and
+								 * check stream_stop() when it is set, as
+								 * select() on Windows only supports sockets */
+#endif
 
 	WalWriteMethod *walmethod;	/* How to write the WAL */
 	char	   *partial_suffix; /* Suffix appended to partially received files */
