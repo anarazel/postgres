@@ -1499,6 +1499,15 @@ primary_conninfo='$root_connstr'
 	return;
 }
 
+# Internal routine returning the cp command used to archive and restore WAL
+# files.  Unlike GNU cp, macOS cp doesn't clone files by default, see init().
+# A clone is safe even though WAL files are recycled and overwritten in place,
+# as the copies don't share data blocks once either is written to.
+sub _wal_cp_command
+{
+	return $Config{osname} eq 'darwin' ? 'cp -c' : 'cp';
+}
+
 # Internal routine to enable archive recovery command on a standby node
 sub enable_restoring
 {
@@ -1515,10 +1524,11 @@ sub enable_restoring
 	# first. Paths also need to be double-quoted to prevent failures where
 	# the path contains spaces.
 	$path =~ s{\\}{\\\\}g if ($PostgreSQL::Test::Utils::windows_os);
+	my $cp = _wal_cp_command();
 	my $copy_command =
 	  $PostgreSQL::Test::Utils::windows_os
 	  ? qq{copy "$path\\\\%f" "%p"}
-	  : qq{cp "$path/%f" "%p"};
+	  : qq{$cp "$path/%f" "%p"};
 
 	$self->append_conf(
 		$self->_recovery_file, qq(
@@ -1585,10 +1595,11 @@ sub enable_archiving
 	# first. Paths also need to be double-quoted to prevent failures where
 	# the path contains spaces.
 	$path =~ s{\\}{\\\\}g if ($PostgreSQL::Test::Utils::windows_os);
+	my $cp = _wal_cp_command();
 	my $copy_command =
 	  $PostgreSQL::Test::Utils::windows_os
 	  ? qq{copy "%p" "$path\\\\%f"}
-	  : qq{cp "%p" "$path/%f"};
+	  : qq{$cp "%p" "$path/%f"};
 
 	# Enable archive_mode and archive_command on node
 	$self->append_conf(
