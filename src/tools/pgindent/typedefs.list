@@ -3417,6 +3417,7 @@ WaitLSNResult
 WaitLSNState
 WaitLSNType
 WaitPMResult
+WaitPMState
 WaitStmt
 WalCloseMethod
 WalCompression
