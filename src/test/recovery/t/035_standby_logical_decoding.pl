@@ -26,18 +26,22 @@ my $node_subscriber = PostgreSQL::Test::Cluster->new('subscriber');
 my $default_timeout = $PostgreSQL::Test::Utils::timeout_default;
 my $res;
 
+# Session on testdb of the primary, until the primary is restarted.
+my $primary_psql;
+
 # Name for the physical slot on primary
 my $primary_slotname = 'primary_physical';
 my $standby_physical_slotname = 'standby_physical';
 
 # Fetch xmin columns from slot's pg_replication_slots row, after waiting for
 # given boolean condition to be true to ensure we've reached a quiescent state.
+# The query runs in the background psql session $psql.
 sub wait_for_xmins
 {
-	my ($node, $slotname, $check_expr) = @_;
+	my ($psql, $slotname, $check_expr) = @_;
 
-	$node->poll_query_until(
-		'postgres', qq[
+	$psql->poll_query_until(
+		qq[
 		SELECT $check_expr
 		FROM pg_catalog.pg_replication_slots
 		WHERE slot_name = '$slotname';
@@ -154,19 +158,19 @@ sub change_hot_standby_feedback_and_wait_for_xmins
 	{
 		# With hot_standby_feedback on, xmin should advance,
 		# but catalog_xmin should still remain NULL since there is no logical slot.
-		wait_for_xmins($node_primary, $primary_slotname,
+		wait_for_xmins($primary_psql, $primary_slotname,
 			"xmin IS NOT NULL AND catalog_xmin IS NULL");
 	}
 	elsif ($hsf)
 	{
 		# With hot_standby_feedback on, xmin and catalog_xmin should advance.
-		wait_for_xmins($node_primary, $primary_slotname,
+		wait_for_xmins($primary_psql, $primary_slotname,
 			"xmin IS NOT NULL AND catalog_xmin IS NOT NULL");
 	}
 	else
 	{
 		# Both should be NULL since hs_feedback is off
-		wait_for_xmins($node_primary, $primary_slotname,
+		wait_for_xmins($primary_psql, $primary_slotname,
 			"xmin IS NULL AND catalog_xmin IS NULL");
 
 	}
@@ -259,31 +263,32 @@ sub wait_until_vacuum_can_remove
 
 	# Note that from this point the checkpointer and bgwriter will skip writing
 	# xl_running_xacts record.
-	$node_primary->safe_psql('testdb',
+	$primary_psql->query(
 		"SELECT injection_points_attach('skip-log-running-xacts', 'error');");
 
 	# Get the current xid horizon,
-	my $xid_horizon = $node_primary->safe_psql('testdb',
+	my $xid_horizon = $primary_psql->query(
 		qq[select pg_snapshot_xmin(pg_current_snapshot());]);
 
 	# Launch our sql.
-	$node_primary->safe_psql('testdb', qq[$sql]);
+	$primary_psql->query(qq[$sql]);
 
 	# Wait until we get a newer horizon.
-	$node_primary->poll_query_until('testdb',
+	$primary_psql->poll_query_until(
 		"SELECT (select pg_snapshot_xmin(pg_current_snapshot())::text::int - $xid_horizon) > 0"
 	) or die "new snapshot does not have a newer horizon";
 
 	# Launch the vacuum command and insert into flush_wal (see CREATE
 	# TABLE flush_wal for the reason).
-	$node_primary->safe_psql(
-		'testdb', qq[VACUUM $vac_option verbose $to_vac;
+	$primary_psql->query(
+		qq[VACUUM $vac_option verbose $to_vac;
 										  INSERT INTO flush_wal DEFAULT VALUES;]);
 
-	$node_primary->wait_for_replay_catchup($node_standby);
+	$node_primary->wait_for_replay_catchup($node_standby, undef,
+		session => $primary_psql);
 
 	# Resume generating the xl_running_xacts record
-	$node_primary->safe_psql('testdb',
+	$primary_psql->query(
 		"SELECT injection_points_detach('skip-log-running-xacts');");
 }
 
@@ -311,8 +316,9 @@ if (!$node_primary->check_extension('injection_points'))
 }
 
 $node_primary->psql('postgres', q[CREATE DATABASE testdb]);
+$primary_psql = $node_primary->background_psql('testdb');
 
-$node_primary->safe_psql('testdb',
+$primary_psql->query(
 	qq[SELECT * FROM pg_create_physical_replication_slot('$primary_slotname');]
 );
 
@@ -344,7 +350,8 @@ $node_standby->append_conf(
 	qq[primary_slot_name = '$primary_slotname'
        max_replication_slots = 5]);
 $node_standby->start;
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 #######################
 # Initialize subscriber node
@@ -414,13 +421,13 @@ $node_standby->safe_psql('postgres',
 # create the logical slots
 create_logical_slots($node_standby, 'behaves_ok_');
 
-$node_primary->safe_psql('testdb',
-	qq[CREATE TABLE decoding_test(x integer, y text);]);
-$node_primary->safe_psql('testdb',
+$primary_psql->query(qq[CREATE TABLE decoding_test(x integer, y text);]);
+$primary_psql->query(
 	qq[INSERT INTO decoding_test(x,y) SELECT s, s::text FROM generate_series(1,10) s;]
 );
 
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 my $result = $node_standby->safe_psql('testdb',
 	qq[SELECT pg_logical_slot_get_changes('behaves_ok_activeslot', NULL, NULL);]
@@ -432,7 +439,7 @@ is(scalar(my @foobar = split /^/m, $result),
 
 # Insert some rows and verify that we get the same results from pg_recvlogical
 # and the SQL interface.
-$node_primary->safe_psql('testdb',
+$primary_psql->query(
 	qq[INSERT INTO decoding_test(x,y) SELECT s, s::text FROM generate_series(1,4) s;]
 );
 
@@ -443,7 +450,8 @@ table public.decoding_test: INSERT: x[integer]:3 y[text]:'3'
 table public.decoding_test: INSERT: x[integer]:4 y[text]:'4'
 COMMIT};
 
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 my $stdout_sql = $node_standby->safe_psql('testdb',
 	qq[SELECT data FROM pg_logical_slot_peek_changes('behaves_ok_activeslot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');]
@@ -456,11 +464,12 @@ my $endpos = $node_standby->safe_psql('testdb',
 );
 
 # Insert some rows after $endpos, which we won't read.
-$node_primary->safe_psql('testdb',
+$primary_psql->query(
 	qq[INSERT INTO decoding_test(x,y) SELECT s, s::text FROM generate_series(5,50) s;]
 );
 
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 my $stdout_recv = $node_standby->pg_recvlogical_upto(
 	'testdb', 'behaves_ok_activeslot', $endpos, $default_timeout,
@@ -485,7 +494,8 @@ $node_primary->safe_psql('postgres', 'CREATE DATABASE otherdb');
 
 # Wait for catchup to ensure that the new database is visible to other sessions
 # on the standby.
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 ($result, $stdout, $stderr) = $node_standby->psql('otherdb',
 	"SELECT lsn FROM pg_logical_slot_peek_changes('behaves_ok_activeslot', NULL, NULL) ORDER BY lsn DESC LIMIT 1;"
@@ -512,7 +522,8 @@ $node_subscriber->safe_psql('postgres',
 $node_primary->safe_psql('postgres',
 	"CREATE PUBLICATION tap_pub for table tab_rep");
 
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 # Subscribe on the standby
 my $standby_connstr = $node_standby->connstr . ' dbname=postgres';
@@ -543,7 +554,8 @@ $node_subscriber->wait_for_subscription_sync($node_standby, 'tap_sub');
 $node_primary->safe_psql('postgres',
 	qq[INSERT INTO tab_rep select generate_series(1,10);]);
 
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 $node_standby->wait_for_catchup('tap_sub');
 
 # Check that the subscriber can see the rows inserted in the primary
@@ -556,7 +568,7 @@ $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub");
 $node_subscriber->stop;
 
 # Create the injection_points extension
-$node_primary->safe_psql('testdb', 'CREATE EXTENSION injection_points;');
+$primary_psql->query('CREATE EXTENSION injection_points;');
 
 ##################################################
 # Recovery conflict: Invalidate conflicting slots, including in-use slots
@@ -575,8 +587,7 @@ reactive_slots_change_hfs_and_wait_for_xmins('behaves_ok_', 'vacuum_full_',
 
 # Ensure that replication slot stats are not empty before triggering the
 # conflict.
-$node_primary->safe_psql('testdb',
-	qq[INSERT INTO decoding_test(x,y) SELECT 100,'100';]);
+$primary_psql->query(qq[INSERT INTO decoding_test(x,y) SELECT 100,'100';]);
 
 $node_standby->poll_query_until('testdb',
 	qq[SELECT total_txns > 0 FROM pg_stat_replication_slots WHERE slot_name = 'vacuum_full_activeslot']
@@ -665,7 +676,8 @@ $node_primary->advance_wal(1);
 $node_primary->safe_psql('postgres', "checkpoint;");
 
 # Wait for the standby to catch up
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 # Request a checkpoint on the standby to trigger the WAL file(s) removal
 $node_standby->safe_psql('postgres', 'checkpoint;');
@@ -811,23 +823,24 @@ reactive_slots_change_hfs_and_wait_for_xmins('no_conflict_', 'pruning_', 0,
 # it is generated between the last two updates, then the catalog_xmin of the
 # active slot could be updated, and hence, the conflict won't occur. See
 # comments atop wait_until_vacuum_can_remove.
-$node_primary->safe_psql('testdb',
+$primary_psql->query(
 	"SELECT injection_points_attach('skip-log-running-xacts', 'error');");
 
 # This should trigger the conflict
-$node_primary->safe_psql('testdb',
+$primary_psql->query(
 	qq[CREATE TABLE prun(id integer, s char(2000)) WITH (fillfactor = 75, user_catalog_table = true);]
 );
-$node_primary->safe_psql('testdb', qq[INSERT INTO prun VALUES (1, 'A');]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'B';]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'C';]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'D';]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'E';]);
+$primary_psql->query(qq[INSERT INTO prun VALUES (1, 'A');]);
+$primary_psql->query(qq[UPDATE prun SET s = 'B';]);
+$primary_psql->query(qq[UPDATE prun SET s = 'C';]);
+$primary_psql->query(qq[UPDATE prun SET s = 'D';]);
+$primary_psql->query(qq[UPDATE prun SET s = 'E';]);
 
-$node_primary->wait_for_replay_catchup($node_standby);
+$node_primary->wait_for_replay_catchup($node_standby, undef,
+	session => $primary_psql);
 
 # Resume generating the xl_running_xacts record
-$node_primary->safe_psql('testdb',
+$primary_psql->query(
 	"SELECT injection_points_detach('skip-log-running-xacts');");
 
 # Check invalidation in the logfile and in pg_stat_database_conflicts
@@ -870,6 +883,7 @@ $node_primary->append_conf(
 	'postgresql.conf', q[
 wal_level = 'replica'
 ]);
+$primary_psql->quit;
 $node_primary->restart;
 
 $node_primary->wait_for_replay_catchup($node_standby);
