@@ -166,6 +166,9 @@ $node_subscriber->wait_for_log(
 
 pass('multiple_unique_conflicts detected on a leaf partition during insert');
 
+# Truncate table to get rid of the error
+$node_subscriber->safe_psql('postgres', "TRUNCATE conf_tab_2;");
+
 ###############################################################################
 # Setup a bidirectional logical replication between node_A & node_B
 ###############################################################################
@@ -776,8 +779,8 @@ if ($injection_points_supported != 0)
 
 	# Wait for the apply worker to stop
 	$node_B->poll_query_until('postgres',
-		"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
-	);
+		"SELECT count(*) = 0 FROM pg_stat_subscription WHERE subname = '$subname_BA' AND pid IS NOT NULL"
+	) or die "Timed out while waiting for the apply worker to stop";
 
 	# Truncate the table to cleanup existing dead rows in the table. Then insert
 	# a new row.
