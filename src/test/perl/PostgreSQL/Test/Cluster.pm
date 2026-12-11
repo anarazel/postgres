@@ -3343,15 +3343,24 @@ sub emit_wal
 }
 
 
-# Private routine returning the current insert LSN of a node, in bytes.
-# Used by the routines below in charge of advancing WAL to arbitrary
-# positions.  The insert LSN is returned in bytes.
+# Private routines like emit_wal(), and returning the current insert LSN of
+# a node in bytes, but running the query in the given background psql
+# session.  Used by the routines below in charge of advancing WAL to
+# arbitrary positions, which need many queries.
+sub _emit_wal_in_session
+{
+	my ($self, $psql, $size) = @_;
+	return int(
+		$psql->query_safe(
+			"SELECT pg_logical_emit_message(true, '', repeat('a', $size)) - '0/0'"
+		));
+}
+
 sub _get_insert_lsn
 {
-	my ($self) = @_;
-	return int(
-		$self->safe_psql(
-			'postgres', "SELECT pg_current_wal_insert_lsn() - '0/0'"));
+	my ($self, $psql) = @_;
+	return
+	  int($psql->query_safe("SELECT pg_current_wal_insert_lsn() - '0/0'"));
 }
 
 =pod
@@ -3372,15 +3381,17 @@ sub advance_wal_out_of_record_splitting_zone
 {
 	my ($self, $wal_block_size) = @_;
 
+	my $psql = $self->background_psql('postgres');
 	my $page_threshold = $wal_block_size / 4;
-	my $end_lsn = $self->_get_insert_lsn();
+	my $end_lsn = $self->_get_insert_lsn($psql);
 	my $page_offset = $end_lsn % $wal_block_size;
 	while ($page_offset >= $wal_block_size - $page_threshold)
 	{
-		$self->emit_wal($page_threshold);
-		$end_lsn = $self->_get_insert_lsn();
+		$self->_emit_wal_in_session($psql, $page_threshold);
+		$end_lsn = $self->_get_insert_lsn($psql);
 		$page_offset = $end_lsn % $wal_block_size;
 	}
+	$psql->quit;
 	return $end_lsn;
 }
 
@@ -3402,14 +3413,16 @@ sub advance_wal_to_record_splitting_zone
 	# Size of record header.
 	my $RECORD_HEADER_SIZE = 24;
 
-	my $end_lsn = $self->_get_insert_lsn();
+	my $psql = $self->background_psql('postgres');
+	my $end_lsn = $self->_get_insert_lsn($psql);
 	my $page_offset = $end_lsn % $wal_block_size;
 
 	# Get fairly close to the end of a page in big steps
 	while ($page_offset <= $wal_block_size - 512)
 	{
-		$self->emit_wal($wal_block_size - $page_offset - 256);
-		$end_lsn = $self->_get_insert_lsn();
+		$self->_emit_wal_in_session($psql,
+			$wal_block_size - $page_offset - 256);
+		$end_lsn = $self->_get_insert_lsn($psql);
 		$page_offset = $end_lsn % $wal_block_size;
 	}
 
@@ -3418,8 +3431,8 @@ sub advance_wal_to_record_splitting_zone
 	my $message_size = $wal_block_size - 80;
 	while ($page_offset <= $wal_block_size - $RECORD_HEADER_SIZE)
 	{
-		$self->emit_wal($message_size);
-		$end_lsn = $self->_get_insert_lsn();
+		$self->_emit_wal_in_session($psql, $message_size);
+		$end_lsn = $self->_get_insert_lsn($psql);
 
 		my $old_offset = $page_offset;
 		$page_offset = $end_lsn % $wal_block_size;
@@ -3436,6 +3449,7 @@ sub advance_wal_to_record_splitting_zone
 			$message_size += 8;
 		}
 	}
+	$psql->quit;
 	return $end_lsn;
 }
 
@@ -4166,15 +4180,14 @@ sub advance_wal
 
 	# Advance by $n segments (= (wal_segment_size * $num) bytes).
 	# pg_switch_wal() forces a WAL flush, making pg_logical_emit_message()
-	# safe to use in non-transactional mode.
-	for (my $i = 0; $i < $num; $i++)
-	{
-		$self->safe_psql(
-			'postgres', qq{
+	# safe to use in non-transactional mode.  Use a single connection.
+	return if $num <= 0;
+	$self->safe_psql(
+		'postgres', qq{
 			SELECT pg_logical_emit_message(false, '', 'foo');
 			SELECT pg_switch_wal();
-			});
-	}
+			} x $num);
+	return;
 }
 
 =item $node->checksum_enable_offline()
