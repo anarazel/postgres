@@ -824,6 +824,9 @@ jobs:
       CXXFLAGS: -O2 -ggdb
       PG_TEST_PG_UPGRADE_MODE: --clone
       PG_TEST_PG_COMBINEBACKUP_MODE: --clone
+      # TESTING: run more tests concurrently than there are CPUs, many tests
+      # spend a good part of their time waiting
+      MESON_TESTTHREADS: 5
 
     steps:
       - *nix_sysinfo_step
