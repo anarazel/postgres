@@ -26,50 +26,55 @@ $node_subscriber->append_conf('postgresql.conf',
 	"max_prepared_transactions = 10");
 $node_subscriber->start;
 
+# Run most statements and the waits for catchup in one session per node.
+my $publisher_session = $node_publisher->background_psql('postgres');
+my $subscriber_session = $node_subscriber->background_psql('postgres');
+
 # Create a table on publisher
-$node_publisher->safe_psql('postgres',
+$publisher_session->query(
 	"CREATE TABLE conf_tab (a int PRIMARY KEY, b int UNIQUE, c int UNIQUE);");
 
-$node_publisher->safe_psql('postgres',
+$publisher_session->query(
 	"CREATE TABLE conf_tab_2 (a int PRIMARY KEY, b int UNIQUE, c int UNIQUE);"
 );
 
 # Create same table on subscriber
-$node_subscriber->safe_psql('postgres',
+$subscriber_session->query(
 	"CREATE TABLE conf_tab (a int PRIMARY key, b int UNIQUE, c int UNIQUE);");
 
-$node_subscriber->safe_psql(
-	'postgres', qq[
+$subscriber_session->query(
+	qq[
 	 CREATE TABLE conf_tab_2 (a int PRIMARY KEY, b int, c int, unique(a,b)) PARTITION BY RANGE (a);
 	 CREATE TABLE conf_tab_2_p1 PARTITION OF conf_tab_2 FOR VALUES FROM (MINVALUE) TO (100);
 ]);
 
 # Setup logical replication
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
-$node_publisher->safe_psql('postgres',
+$publisher_session->query(
 	"CREATE PUBLICATION pub_tab FOR TABLE conf_tab, conf_tab_2");
 
 # Create the subscription
 my $appname = 'sub_tab';
-$node_subscriber->safe_psql(
-	'postgres',
+$subscriber_session->query(
 	"CREATE SUBSCRIPTION sub_tab
 	 CONNECTION '$publisher_connstr application_name=$appname'
 	 PUBLICATION pub_tab WITH (conflict_log_destination=all)");
 
 # Wait for initial table sync to finish
-$node_subscriber->wait_for_subscription_sync($node_publisher, $appname);
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, $appname, undef,
+	session => $subscriber_session,
+	publisher_session => $publisher_session);
 
 ##################################################
 # INSERT data on Pub and Sub
 ##################################################
 
 # Insert data in the publisher table
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO conf_tab VALUES (1,1,1);");
+$publisher_session->query("INSERT INTO conf_tab VALUES (1,1,1);");
 
 # Insert data in the subscriber table
-$node_subscriber->safe_psql('postgres',
+$subscriber_session->query(
 	"INSERT INTO conf_tab VALUES (2,2,2), (3,3,3), (4,4,4);");
 
 ##################################################
@@ -77,8 +82,7 @@ $node_subscriber->safe_psql('postgres',
 ##################################################
 my $log_offset = -s $node_subscriber->logfile;
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO conf_tab VALUES (2,3,4);");
+$publisher_session->query("INSERT INTO conf_tab VALUES (2,3,4);");
 
 # Confirm that this causes an error on the subscriber
 $node_subscriber->wait_for_log(
@@ -92,12 +96,11 @@ $node_subscriber->wait_for_log(
 # Verify the contents of the Conflict Log Table (CLT)
 # ERROR-level conflicts halt replication and are reported only to server logs,
 # so the CLT should remain empty.
-my $subid = $node_subscriber->safe_psql('postgres',
+my $subid = $subscriber_session->query(
 	"SELECT oid FROM pg_subscription WHERE subname = 'sub_tab';");
 my $clt = "pg_conflict.pg_conflict_log_$subid";
 
-my $conflict_count =
-  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM $clt;");
+my $conflict_count = $subscriber_session->query("SELECT count(*) FROM $clt;");
 is($conflict_count, '0',
 	'Verified multiple_unique_conflicts is not logged into conflict log table'
 );
@@ -105,7 +108,7 @@ is($conflict_count, '0',
 pass('multiple_unique_conflicts detected during insert');
 
 # Truncate table to get rid of the error
-$node_subscriber->safe_psql('postgres', "TRUNCATE conf_tab;");
+$subscriber_session->query("TRUNCATE conf_tab;");
 
 ##################################################
 # Test multiple_unique_conflicts due to UPDATE
@@ -113,15 +116,13 @@ $node_subscriber->safe_psql('postgres', "TRUNCATE conf_tab;");
 $log_offset = -s $node_subscriber->logfile;
 
 # Insert data in the publisher table
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO conf_tab VALUES (5,5,5);");
+$publisher_session->query("INSERT INTO conf_tab VALUES (5,5,5);");
 
 # Insert data in the subscriber table
-$node_subscriber->safe_psql('postgres',
+$subscriber_session->query(
 	"INSERT INTO conf_tab VALUES (6,6,6), (7,7,7), (8,8,8);");
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE conf_tab set a=6, b=7, c=8 where a=5;");
+$publisher_session->query("UPDATE conf_tab set a=6, b=7, c=8 where a=5;");
 
 # Confirm that this causes an error on the subscriber
 $node_subscriber->wait_for_log(
@@ -133,8 +134,7 @@ $node_subscriber->wait_for_log(
 	$log_offset);
 
 # Verify that the CLT still does not contain ERROR-level conflicts
-$conflict_count =
-  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM $clt;");
+$conflict_count = $subscriber_session->query("SELECT count(*) FROM $clt;");
 is($conflict_count, '0',
 	'Verified multiple_unique_conflicts during UPDATE is not logged into conflict log table'
 );
@@ -142,7 +142,7 @@ is($conflict_count, '0',
 pass('multiple_unique_conflicts detected during update');
 
 # Truncate table to get rid of the error
-$node_subscriber->safe_psql('postgres', "TRUNCATE conf_tab;");
+$subscriber_session->query("TRUNCATE conf_tab;");
 
 
 ##################################################
@@ -150,12 +150,10 @@ $node_subscriber->safe_psql('postgres', "TRUNCATE conf_tab;");
 ##################################################
 
 # Insert data in the subscriber table
-$node_subscriber->safe_psql('postgres',
-	"INSERT INTO conf_tab_2 VALUES (55,2,3);");
+$subscriber_session->query("INSERT INTO conf_tab_2 VALUES (55,2,3);");
 
 # Insert data in the publisher table
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO conf_tab_2 VALUES (55,2,3);");
+$publisher_session->query("INSERT INTO conf_tab_2 VALUES (55,2,3);");
 
 $node_subscriber->wait_for_log(
 	qr/conflict detected on relation \"public.conf_tab_2_p1\": conflict=multiple_unique_conflicts.*
@@ -167,7 +165,7 @@ $node_subscriber->wait_for_log(
 pass('multiple_unique_conflicts detected on a leaf partition during insert');
 
 # Truncate table to get rid of the error
-$node_subscriber->safe_psql('postgres', "TRUNCATE conf_tab_2;");
+$subscriber_session->query("TRUNCATE conf_tab_2;");
 
 ###############################################################################
 # Setup a bidirectional logical replication between node_A & node_B
@@ -186,18 +184,23 @@ $node_A->append_conf(
 	qq{track_commit_timestamp = on
 	autovacuum = off
 	log_min_messages = 'debug2'});
+$publisher_session->quit;
 $node_A->restart;
 
 # node_B
 my $node_B = $node_subscriber;
 $node_B->append_conf('postgresql.conf', "track_commit_timestamp = on");
+$subscriber_session->quit;
 $node_B->restart;
 
+my $session_A = $node_A->background_psql('postgres');
+my $session_B = $node_B->background_psql('postgres');
+
 # Create table on node_A
-$node_A->safe_psql('postgres', "CREATE TABLE tab (a int PRIMARY KEY, b int)");
+$session_A->query("CREATE TABLE tab (a int PRIMARY KEY, b int)");
 
 # Create the same table on node_B
-$node_B->safe_psql('postgres', "CREATE TABLE tab (a int PRIMARY KEY, b int)");
+$session_B->query("CREATE TABLE tab (a int PRIMARY KEY, b int)");
 
 my $subname_AB = 'tap_sub_a_b';
 my $subname_BA = 'tap_sub_b_a';
@@ -205,9 +208,8 @@ my $subname_BA = 'tap_sub_b_a';
 # Setup logical replication
 # node_A (pub) -> node_B (sub)
 my $node_A_connstr = $node_A->connstr . ' dbname=postgres';
-$node_A->safe_psql('postgres', "CREATE PUBLICATION tap_pub_A FOR TABLE tab");
-$node_B->safe_psql(
-	'postgres', "
+$session_A->query("CREATE PUBLICATION tap_pub_A FOR TABLE tab");
+$session_B->query("
 	CREATE SUBSCRIPTION $subname_BA
 	CONNECTION '$node_A_connstr application_name=$subname_BA'
 	PUBLICATION tap_pub_A
@@ -216,24 +218,28 @@ $node_B->safe_psql(
 
 # node_B (pub) -> node_A (sub)
 my $node_B_connstr = $node_B->connstr . ' dbname=postgres';
-$node_B->safe_psql('postgres', "CREATE PUBLICATION tap_pub_B FOR TABLE tab");
-$node_A->safe_psql(
-	'postgres', "
+$session_B->query("CREATE PUBLICATION tap_pub_B FOR TABLE tab");
+$session_A->query("
 	CREATE SUBSCRIPTION $subname_AB
 	CONNECTION '$node_B_connstr application_name=$subname_AB'
 	PUBLICATION tap_pub_B
 	WITH (origin = none, copy_data = off, conflict_log_destination = 'all')");
 
 # Wait for initial table sync to finish
-$node_A->wait_for_subscription_sync($node_B, $subname_AB);
-$node_B->wait_for_subscription_sync($node_A, $subname_BA);
+$node_A->wait_for_subscription_sync(
+	$node_B, $subname_AB, undef,
+	session => $session_A,
+	publisher_session => $session_B);
+$node_B->wait_for_subscription_sync(
+	$node_A, $subname_BA, undef,
+	session => $session_B,
+	publisher_session => $session_A);
 
 is(1, 1, 'Bidirectional replication setup is complete');
 
 # Confirm that the conflict detection slot is created on Node B and the xmin
 # value is valid.
-ok( $node_B->poll_query_until(
-		'postgres',
+ok( $session_B->poll_query_until(
 		"SELECT xmin IS NOT NULL from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the xmin value of slot 'pg_conflict_detection' is valid on Node B");
@@ -257,7 +263,7 @@ like(
 $node_A->psql('postgres', "ALTER SUBSCRIPTION $subname_AB DISABLE;");
 
 # Wait for the apply worker to stop
-$node_A->poll_query_until('postgres',
+$session_A->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
 );
 
@@ -270,12 +276,11 @@ like(
 	"altering retain_dead_tuples is allowed for disabled subscription");
 
 # Re-enable the subscription
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB ENABLE;");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB ENABLE;");
 
 # Confirm that the conflict detection slot is created on Node A and the xmin
 # value is valid.
-ok( $node_A->poll_query_until(
-		'postgres',
+ok( $session_A->poll_query_until(
 		"SELECT xmin IS NOT NULL from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the xmin value of slot 'pg_conflict_detection' is valid on Node A");
@@ -306,25 +311,25 @@ $node_A->psql('postgres',
 ###############################################################################
 
 # Insert a record
-$node_A->safe_psql('postgres', "INSERT INTO tab VALUES (1, 1), (2, 2);");
-$node_A->wait_for_catchup($subname_BA);
+$session_A->query("INSERT INTO tab VALUES (1, 1), (2, 2);");
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
 
-my $result = $node_B->safe_psql('postgres', "SELECT * FROM tab;");
+my $result = $session_B->query("SELECT * FROM tab;");
 is( $result, qq(1|1
 2|2), 'check replicated insert on node B');
 
 # Disable the logical replication from node B to node A
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB DISABLE");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB DISABLE");
 
 # Wait for the apply worker to stop
-$node_A->poll_query_until('postgres',
+$session_A->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
 );
 
 my $log_location = -s $node_B->logfile;
 
-$node_B->safe_psql('postgres', "UPDATE tab SET b = 3 WHERE a = 1;");
-$node_A->safe_psql('postgres', "DELETE FROM tab WHERE a = 1;");
+$session_B->query("UPDATE tab SET b = 3 WHERE a = 1;");
+$session_A->query("DELETE FROM tab WHERE a = 1;");
 
 ($cmdret, $stdout, $stderr) =
   $node_A->psql('postgres', qq(VACUUM (verbose) public.tab;));
@@ -335,7 +340,7 @@ like(
 	'the deleted column is non-removable');
 
 # Ensure the DELETE is replayed on Node B
-$node_A->wait_for_catchup($subname_BA);
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
 
 # Check the conflict detected on Node B
 my $logfile = slurp_file($node_B->logfile(), $log_location);
@@ -345,15 +350,15 @@ like(
 .*DETAIL:.* Deleting the row that was modified locally in transaction [0-9]+ at .*: local row \(1, 3\), replica identity \(a\)=\(1\)./,
 	'delete target row was modified in tab');
 
-my $subid_BA = $node_B->safe_psql('postgres',
+my $subid_BA = $session_B->query(
 	"SELECT oid FROM pg_subscription WHERE subname = '$subname_BA';");
 my $clt_BA = "pg_conflict.pg_conflict_log_$subid_BA";
-my $clt_check_ba = $node_B->poll_query_until('postgres',
+my $clt_check_ba = $session_B->poll_query_until(
 	"SELECT count(*) > 0 FROM $clt_BA WHERE conflict_type = 'delete_origin_differs';"
 );
 is($clt_check_ba, 1, 'delete_origin_differs logged into CLT on Node B');
 
-my $clt_row_ba = $node_B->safe_psql('postgres',
+my $clt_row_ba = $session_B->query(
 	"SELECT replica_identity_full, replica_identity::text, (local_conflicts[1]->>'xid') IS NOT NULL FROM $clt_BA WHERE conflict_type = 'delete_origin_differs';"
 );
 is($clt_row_ba, 'f|{"a":"1"}|t',
@@ -361,8 +366,8 @@ is($clt_row_ba, 'f|{"a":"1"}|t',
 
 $log_location = -s $node_A->logfile;
 
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB ENABLE;");
-$node_B->wait_for_catchup($subname_AB);
+$session_A->query("ALTER SUBSCRIPTION $subname_AB ENABLE;");
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
 $logfile = slurp_file($node_A->logfile(), $log_location);
 like(
@@ -372,28 +377,27 @@ like(
 .*The row to be updated was deleted locally in transaction [0-9]+ at .*/,
 	'update target row was deleted in tab');
 
-my $subid_AB = $node_A->safe_psql('postgres',
+my $subid_AB = $session_A->query(
 	"SELECT oid FROM pg_subscription WHERE subname = '$subname_AB';");
 my $clt_AB = "pg_conflict.pg_conflict_log_$subid_AB";
-my $clt_check_ab = $node_A->poll_query_until('postgres',
+my $clt_check_ab = $session_A->poll_query_until(
 	"SELECT count(*) > 0 FROM $clt_AB WHERE conflict_type = 'update_deleted';"
 );
 is($clt_check_ab, 1, 'update_deleted logged into CLT on Node A');
 
-my $clt_row_ab = $node_A->safe_psql('postgres',
+my $clt_row_ab = $session_A->query(
 	"SELECT replica_identity_full, replica_identity::text, (local_conflicts[1]->>'xid') IS NOT NULL FROM $clt_AB WHERE conflict_type = 'update_deleted';"
 );
 is($clt_row_ab, 'f|{"a":"1"}|t',
 	'update_deleted records RI key columns and local conflict xid');
 
 # Remember the next transaction ID to be assigned
-my $next_xid = $node_A->safe_psql('postgres', "SELECT txid_current() + 1;");
+my $next_xid = $session_A->query("SELECT txid_current() + 1;");
 
 # Confirm that the xmin value is advanced to the latest nextXid. If no
 # transactions are running, the apply worker selects nextXid as the candidate
 # for the non-removable xid. See GetOldestActiveTransactionId().
-ok( $node_A->poll_query_until(
-		'postgres',
+ok( $session_A->poll_query_until(
 		"SELECT xmin = $next_xid from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the xmin value of slot 'pg_conflict_detection' is updated on Node A");
@@ -405,25 +409,25 @@ ok( $node_A->poll_query_until(
 
 # Drop the primary key from tab on node A and set REPLICA IDENTITY to FULL to
 # enforce sequential scanning of the table.
-$node_A->safe_psql('postgres', "ALTER TABLE tab REPLICA IDENTITY FULL");
-$node_B->safe_psql('postgres', "ALTER TABLE tab REPLICA IDENTITY FULL");
-$node_A->safe_psql('postgres', "ALTER TABLE tab DROP CONSTRAINT tab_pkey;");
+$session_A->query("ALTER TABLE tab REPLICA IDENTITY FULL");
+$session_B->query("ALTER TABLE tab REPLICA IDENTITY FULL");
+$session_A->query("ALTER TABLE tab DROP CONSTRAINT tab_pkey;");
 
 # Disable the logical replication from node B to node A
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB DISABLE");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB DISABLE");
 
 # Wait for the apply worker to stop
-$node_A->poll_query_until('postgres',
+$session_A->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
 );
 
-$node_B->safe_psql('postgres', "UPDATE tab SET b = 4 WHERE a = 2;");
-$node_A->safe_psql('postgres', "DELETE FROM tab WHERE a = 2;");
+$session_B->query("UPDATE tab SET b = 4 WHERE a = 2;");
+$session_A->query("DELETE FROM tab WHERE a = 2;");
 
 $log_location = -s $node_A->logfile;
 
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB ENABLE;");
-$node_B->wait_for_catchup($subname_AB);
+$session_A->query("ALTER SUBSCRIPTION $subname_AB ENABLE;");
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
 $logfile = slurp_file($node_A->logfile(), $log_location);
 like(
@@ -433,7 +437,7 @@ like(
 .*The row to be updated was deleted locally in transaction [0-9]+ at .*/,
 	'update target row was deleted in tab');
 
-my $clt_row_ab_full = $node_A->safe_psql('postgres',
+my $clt_row_ab_full = $session_A->query(
 	"SELECT replica_identity_full, replica_identity IS NULL, (local_conflicts[1]->>'xid') IS NOT NULL FROM $clt_AB WHERE replica_identity_full = true;"
 );
 is($clt_row_ab_full, 't|t|t',
@@ -460,29 +464,30 @@ my $cast_ddl = qq{
 	CREATE TABLE tab_cast (a ri_color PRIMARY KEY, b int);
 };
 
-$node_A->safe_psql('postgres', $cast_ddl);
-$node_B->safe_psql('postgres', $cast_ddl);
+$session_A->query($cast_ddl);
+$session_B->query($cast_ddl);
 
-$node_A->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_A ADD TABLE tab_cast");
-$node_B->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
-$node_B->wait_for_subscription_sync($node_A, $subname_BA);
+$session_A->query("ALTER PUBLICATION tap_pub_A ADD TABLE tab_cast");
+$session_B->query("ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
+$node_B->wait_for_subscription_sync(
+	$node_A, $subname_BA, undef,
+	session => $session_B,
+	publisher_session => $session_A);
 
 # Replicate a row, remove it locally, then delete it on node_A so that the
 # delete cannot find its target and the replica identity gets recorded.
-$node_A->safe_psql('postgres', "INSERT INTO tab_cast VALUES ('red', 1)");
-$node_A->wait_for_catchup($subname_BA);
-$node_B->safe_psql('postgres', "DELETE FROM tab_cast");
-$node_A->safe_psql('postgres', "DELETE FROM tab_cast WHERE a = 'red'");
-$node_A->wait_for_catchup($subname_BA);
+$session_A->query("INSERT INTO tab_cast VALUES ('red', 1)");
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
+$session_B->query("DELETE FROM tab_cast");
+$session_A->query("DELETE FROM tab_cast WHERE a = 'red'");
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
 
-my $clt_check_cast = $node_B->poll_query_until('postgres',
+my $clt_check_cast = $session_B->poll_query_until(
 	"SELECT count(*) > 0 FROM $clt_BA WHERE relname = 'tab_cast';");
 is($clt_check_cast, 1,
 	'delete_missing on tab_cast logged into CLT on Node B');
 
-my $clt_row_cast = $node_B->safe_psql('postgres',
+my $clt_row_cast = $session_B->query(
 	"SELECT replica_identity::text FROM $clt_BA WHERE relname = 'tab_cast';");
 is($clt_row_cast, '{"a":"red"}',
 	'replica identity is rendered by the type output function, not by a cast to json'
@@ -490,61 +495,56 @@ is($clt_row_cast, '{"a":"red"}',
 
 # Restore tap_pub_A to publishing only 'tab'. Later tests subscribe to it from
 # another database, which does not have tab_cast.
-$node_A->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_A DROP TABLE tab_cast");
-$node_B->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
+$session_A->query("ALTER PUBLICATION tap_pub_A DROP TABLE tab_cast");
+$session_B->query("ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
 
 my $cast_cleanup = q{
 	DROP TABLE tab_cast;
 	DROP TYPE ri_color CASCADE;
 };
 
-$node_A->safe_psql('postgres', $cast_cleanup);
-$node_B->safe_psql('postgres', $cast_cleanup);
+$session_A->query($cast_cleanup);
+$session_B->query($cast_cleanup);
 
 ###############################################################################
 # Check that a replica identity value too large to record is replaced by a
 # marker rather than stored, and that has_omitted_values flags the row.
 ###############################################################################
 
-$node_A->safe_psql('postgres',
-	"CREATE TABLE tab_big (a text PRIMARY KEY, b int)");
-$node_B->safe_psql('postgres',
-	"CREATE TABLE tab_big (a text PRIMARY KEY, b int)");
+$session_A->query("CREATE TABLE tab_big (a text PRIMARY KEY, b int)");
+$session_B->query("CREATE TABLE tab_big (a text PRIMARY KEY, b int)");
 
-$node_A->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_A ADD TABLE tab_big");
-$node_B->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
-$node_B->wait_for_subscription_sync($node_A, $subname_BA);
+$session_A->query("ALTER PUBLICATION tap_pub_A ADD TABLE tab_big");
+$session_B->query("ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
+$node_B->wait_for_subscription_sync(
+	$node_A, $subname_BA, undef,
+	session => $session_B,
+	publisher_session => $session_A);
 
 # One key at the cap (64kB), recorded verbatim, and one over it, omitted.
-$node_A->safe_psql(
-	'postgres', qq{
+$session_A->query(
+	qq{
 	INSERT INTO tab_big VALUES (repeat('s', 65536), 1);
 	INSERT INTO tab_big VALUES (repeat('L', 65537), 2);
 });
-$node_A->wait_for_catchup($subname_BA);
-$node_B->safe_psql('postgres', "DELETE FROM tab_big");
-$node_A->safe_psql('postgres', "DELETE FROM tab_big");
-$node_A->wait_for_catchup($subname_BA);
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
+$session_B->query("DELETE FROM tab_big");
+$session_A->query("DELETE FROM tab_big");
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
 
-my $clt_check_big = $node_B->poll_query_until('postgres',
+my $clt_check_big = $session_B->poll_query_until(
 	"SELECT count(*) = 2 FROM $clt_BA WHERE relname = 'tab_big';");
 is($clt_check_big, 1,
 	'both delete_missing conflicts on tab_big logged into CLT');
 
-my $clt_row_small = $node_B->safe_psql(
-	'postgres',
+my $clt_row_small = $session_B->query(
 	"SELECT has_omitted_values, length(replica_identity->>'a')
 	 FROM $clt_BA
 	 WHERE relname = 'tab_big' AND NOT has_omitted_values;");
 is($clt_row_small, 'f|65536',
 	'a replica identity value at the cap is recorded verbatim');
 
-my $clt_row_big = $node_B->safe_psql(
-	'postgres',
+my $clt_row_big = $session_B->query(
 	"SELECT has_omitted_values,
 	        replica_identity->'a'->>'omitted',
 	        replica_identity->'a'->>'length'
@@ -555,12 +555,10 @@ is($clt_row_big, 't|true|65537',
 );
 
 # Restore tap_pub_A to publishing only 'tab', as the later tests expect.
-$node_A->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_A DROP TABLE tab_big");
-$node_B->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
-$node_A->safe_psql('postgres', "DROP TABLE tab_big");
-$node_B->safe_psql('postgres', "DROP TABLE tab_big");
+$session_A->query("ALTER PUBLICATION tap_pub_A DROP TABLE tab_big");
+$session_B->query("ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
+$session_A->query("DROP TABLE tab_big");
+$session_B->query("DROP TABLE tab_big");
 
 ###############################################################################
 # Ensure that a deferrable primary key is not used to match deleted tuples in
@@ -572,42 +570,42 @@ $node_B->safe_psql('postgres', "DROP TABLE tab_big");
 # Create the table and publish it from node B only, so that local changes on
 # node A are not sent back. Skip the initial copy, so that node A never has
 # the row from node B.
-$node_B->safe_psql(
-	'postgres', "
+$session_B->query("
 	CREATE TABLE tab_defer (a int, b int);
 	ALTER TABLE tab_defer REPLICA IDENTITY FULL;
 	INSERT INTO tab_defer VALUES (1, 1);");
-$node_A->safe_psql('postgres', "CREATE TABLE tab_defer (a int, b int)");
-$node_B->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_B ADD TABLE tab_defer");
-$node_A->safe_psql('postgres',
+$session_A->query("CREATE TABLE tab_defer (a int, b int)");
+$session_B->query("ALTER PUBLICATION tap_pub_B ADD TABLE tab_defer");
+$session_A->query(
 	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION WITH (copy_data = false)"
 );
-$node_A->wait_for_subscription_sync($node_B, $subname_AB);
+$node_A->wait_for_subscription_sync(
+	$node_B, $subname_AB, undef,
+	session => $session_A,
+	publisher_session => $session_B);
 
 # Disable the logical replication from node B to node A
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB DISABLE");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB DISABLE");
 
 # Wait for the apply worker to stop
-$node_A->poll_query_until('postgres',
+$session_A->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
 );
 
 # The primary key is created after the conflict detection slot's xmin, so it
 # cannot be used to find deleted tuples and a sequential scan is used instead.
 # Then delete a local row that has the same key but a different value.
-$node_A->safe_psql(
-	'postgres', "
+$session_A->query("
 	ALTER TABLE tab_defer ADD PRIMARY KEY (a) DEFERRABLE;
 	INSERT INTO tab_defer VALUES (1, 10);
 	DELETE FROM tab_defer WHERE a = 1;");
 
-$node_B->safe_psql('postgres', "UPDATE tab_defer SET b = 2 WHERE a = 1;");
+$session_B->query("UPDATE tab_defer SET b = 2 WHERE a = 1;");
 
 $log_location = -s $node_A->logfile;
 
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB ENABLE;");
-$node_B->wait_for_catchup($subname_AB);
+$session_A->query("ALTER SUBSCRIPTION $subname_AB ENABLE;");
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
 $logfile = slurp_file($node_A->logfile(), $log_location);
 like(
@@ -618,12 +616,10 @@ like(
 );
 
 # Clean up
-$node_B->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_B DROP TABLE tab_defer");
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
-$node_A->safe_psql('postgres', "DROP TABLE tab_defer");
-$node_B->safe_psql('postgres', "DROP TABLE tab_defer");
+$session_B->query("ALTER PUBLICATION tap_pub_B DROP TABLE tab_defer");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
+$session_A->query("DROP TABLE tab_defer");
+$session_B->query("DROP TABLE tab_defer");
 
 ###############################################################################
 # Check that the search for a deleted tuple rechecks a candidate found through
@@ -643,8 +639,7 @@ $node_B->safe_psql('postgres', "DROP TABLE tab_defer");
 ###############################################################################
 
 # Publisher table holding the row that will be updated.
-$node_B->safe_psql(
-	'postgres', "
+$session_B->query("
 	CREATE TABLE tab_mr (id int4multirange, valid_at daterange, v int);
 	ALTER TABLE tab_mr REPLICA IDENTITY FULL;
 	INSERT INTO tab_mr VALUES ('{[1,5)}', '[2000-01-01,2010-01-01)', 1);
@@ -654,14 +649,17 @@ $node_B->safe_psql(
 # Subscriber table with the lossy replica identity index. The index is
 # created before the conflict detection slot's xmin is pinned below, so that
 # it can be used to find deleted tuples.
-$node_A->safe_psql('postgres',
+$session_A->query(
 	"CREATE TABLE tab_mr (id int4multirange, valid_at daterange, v int, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))"
 );
 
-$node_A->safe_psql('postgres',
+$session_A->query(
 	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION WITH (copy_data = false)"
 );
-$node_A->wait_for_subscription_sync($node_B, $subname_AB);
+$node_A->wait_for_subscription_sync(
+	$node_B, $subname_AB, undef,
+	session => $session_A,
+	publisher_session => $session_B);
 
 # Pin the conflict detection slot's xmin: hold an open transaction with an
 # assigned transaction ID so that oldest_nonremovable_xid cannot advance past
@@ -671,16 +669,14 @@ my $holder = $node_A->background_psql('postgres');
 $holder->query_safe('BEGIN');
 my $pinned_xid = $holder->query_safe('SELECT txid_current()');
 
-ok( $node_A->poll_query_until(
-		'postgres',
+ok( $session_A->poll_query_until(
 		"SELECT xmin = $pinned_xid FROM pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"conflict detection slot xmin pinned at $pinned_xid");
 
 # Insert and locally delete the row: a different multirange with the
 # same bounding range as the publisher's key.
-$node_A->safe_psql(
-	'postgres', "
+$session_A->query("
 	INSERT INTO tab_mr VALUES ('{[1,2),[3,5)}', '[2000-01-01,2010-01-01)', 9);
 	DELETE FROM tab_mr WHERE id = '{[1,2),[3,5)}';
 ");
@@ -688,10 +684,9 @@ $node_A->safe_psql(
 $log_location = -s $node_A->logfile;
 
 # The publisher updates its row; the old key sent is '{[1,5)}'.
-$node_B->safe_psql('postgres',
-	"UPDATE tab_mr SET v = 2 WHERE id = '{[1,5)}'");
+$session_B->query("UPDATE tab_mr SET v = 2 WHERE id = '{[1,5)}'");
 
-$node_B->wait_for_catchup($subname_AB);
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
 $logfile = slurp_file($node_A->logfile(), $log_location);
 
@@ -706,22 +701,20 @@ ok( $logfile !~ /conflict detected on relation "public.tab_mr": conflict=update_
 	'deleted row sharing the bounding range is not reported as update_deleted');
 
 # The replica identity key must be recorded in a form that matches the value.
-is( $node_A->safe_psql(
-		'postgres',
-		"SELECT replica_identity::text FROM $clt_AB
-		 WHERE relname = 'tab_mr' AND conflict_type = 'update_missing';"),
+is( scalar(
+		$session_A->query(
+			"SELECT replica_identity::text FROM $clt_AB
+		 WHERE relname = 'tab_mr' AND conflict_type = 'update_missing';")),
 	'{"id":"{[1,5)}","valid_at":"[2000-01-01,2010-01-01)"}',
 	'replica identity of a multirange key recorded in the conflict log table');
 
 # Clean up
 $holder->query_safe('COMMIT');
 ok($holder->quit, 'release the pinned transaction');
-$node_B->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_B DROP TABLE tab_mr");
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
-$node_A->safe_psql('postgres', "DROP TABLE tab_mr");
-$node_B->safe_psql('postgres', "DROP TABLE tab_mr");
+$session_B->query("ALTER PUBLICATION tap_pub_B DROP TABLE tab_mr");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
+$session_A->query("DROP TABLE tab_mr");
+$session_B->query("DROP TABLE tab_mr");
 
 ###############################################################################
 # Check that the xmin value of the conflict detection slot can be advanced when
@@ -729,27 +722,25 @@ $node_B->safe_psql('postgres', "DROP TABLE tab_mr");
 ###############################################################################
 
 # Remove the table from the publication
-$node_B->safe_psql('postgres', "ALTER PUBLICATION tap_pub_B DROP TABLE tab");
+$session_B->query("ALTER PUBLICATION tap_pub_B DROP TABLE tab");
 
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
 
 # Remember the next transaction ID to be assigned
-$next_xid = $node_A->safe_psql('postgres', "SELECT txid_current() + 1;");
+$next_xid = $session_A->query("SELECT txid_current() + 1;");
 
 # Confirm that the xmin value is advanced to the latest nextXid. If no
 # transactions are running, the apply worker selects nextXid as the candidate
 # for the non-removable xid. See GetOldestActiveTransactionId().
-ok( $node_A->poll_query_until(
-		'postgres',
+ok( $session_A->poll_query_until(
 		"SELECT xmin = $next_xid from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the xmin value of slot 'pg_conflict_detection' is updated on Node A");
 
 # Re-add the table to the publication for further tests
-$node_B->safe_psql('postgres', "ALTER PUBLICATION tap_pub_B ADD TABLE tab");
+$session_B->query("ALTER PUBLICATION tap_pub_B ADD TABLE tab");
 
-$node_A->safe_psql('postgres',
+$session_A->query(
 	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION WITH (copy_data = false)"
 );
 
@@ -771,31 +762,33 @@ if ($injection_points_supported != 0)
 		'postgresql.conf',
 		"shared_preload_libraries = 'injection_points'
 		max_prepared_transactions = 1");
+	$session_B->quit;
 	$node_B->restart;
+	$session_B = $node_B->background_psql('postgres');
 
 	# Disable the subscription on Node B for testing only one-way
 	# replication.
 	$node_B->psql('postgres', "ALTER SUBSCRIPTION $subname_BA DISABLE;");
 
 	# Wait for the apply worker to stop
-	$node_B->poll_query_until('postgres',
+	$session_B->poll_query_until(
 		"SELECT count(*) = 0 FROM pg_stat_subscription WHERE subname = '$subname_BA' AND pid IS NOT NULL"
 	) or die "Timed out while waiting for the apply worker to stop";
 
 	# Truncate the table to cleanup existing dead rows in the table. Then insert
 	# a new row.
-	$node_B->safe_psql(
-		'postgres', qq(
+	$session_B->query(
+		qq(
 		TRUNCATE tab;
 		INSERT INTO tab VALUES(1, 1);
 	));
 
-	$node_B->wait_for_catchup($subname_AB);
+	$node_B->wait_for_catchup($subname_AB, undef, undef,
+		session => $session_B);
 
 	# Create the injection_points extension on the publisher node and attach to the
 	# commit-after-delay-checkpoint injection point.
-	$node_B->safe_psql(
-		'postgres',
+	$session_B->query(
 		"CREATE EXTENSION injection_points;
 		 SELECT injection_points_attach('commit-after-delay-checkpoint', 'wait');"
 	);
@@ -819,17 +812,17 @@ if ($injection_points_supported != 0)
 		'commit-after-delay-checkpoint');
 
 	# Confirm the update is suspended
-	$result = $node_B->safe_psql('postgres', 'SELECT * FROM tab WHERE a = 1');
+	$result = $session_B->query('SELECT * FROM tab WHERE a = 1');
 	is($result, qq(1|1), 'publisher sees the old row');
 
 	# Delete the row on the subscriber. The deleted row should be retained due to a
 	# transaction on the publisher, which is currently marked with the
 	# DELAY_CHKPT_IN_COMMIT flag.
-	$node_A->safe_psql('postgres', "DELETE FROM tab WHERE a = 1;");
+	$session_A->query("DELETE FROM tab WHERE a = 1;");
 
 	# Get the commit timestamp for the delete
-	my $sub_ts = $node_A->safe_psql('postgres',
-		"SELECT timestamp FROM pg_last_committed_xact();");
+	my $sub_ts =
+	  $session_A->query("SELECT timestamp FROM pg_last_committed_xact();");
 
 	$log_location = -s $node_A->logfile;
 
@@ -857,8 +850,7 @@ if ($injection_points_supported != 0)
 
 	# Wakeup and detach the injection point on the publisher node. The prepared
 	# transaction should now commit.
-	$node_B->safe_psql(
-		'postgres',
+	$session_B->query(
 		"SELECT injection_points_wakeup('commit-after-delay-checkpoint');
 		 SELECT injection_points_detach('commit-after-delay-checkpoint');"
 	);
@@ -867,11 +859,12 @@ if ($injection_points_supported != 0)
 	ok($pub_session->quit, "close publisher session");
 
 	# Confirm that the transaction committed
-	$result = $node_B->safe_psql('postgres', 'SELECT * FROM tab WHERE a = 1');
+	$result = $session_B->query('SELECT * FROM tab WHERE a = 1');
 	is($result, qq(1|2), 'publisher sees the new row');
 
 	# Ensure the UPDATE is replayed on subscriber
-	$node_B->wait_for_catchup($subname_AB);
+	$node_B->wait_for_catchup($subname_AB, undef, undef,
+		session => $session_B);
 
 	$logfile = slurp_file($node_A->logfile(), $log_location);
 	like(
@@ -882,25 +875,24 @@ if ($injection_points_supported != 0)
 		'update target row was deleted in tab');
 
 	# Remember the next transaction ID to be assigned
-	$next_xid = $node_A->safe_psql('postgres', "SELECT txid_current() + 1;");
+	$next_xid = $session_A->query("SELECT txid_current() + 1;");
 
 	# Confirm that the xmin value is advanced to the latest nextXid after the
 	# prepared transaction on the publisher has been committed.
-	ok( $node_A->poll_query_until(
-			'postgres',
+	ok( $session_A->poll_query_until(
 			"SELECT xmin = $next_xid from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 		),
 		"the xmin value of slot 'pg_conflict_detection' is updated on subscriber"
 	);
 
 	# Get the commit timestamp for the publisher's update
-	my $pub_ts = $node_B->safe_psql('postgres',
+	my $pub_ts = $session_B->query(
 		"SELECT pg_xact_commit_timestamp(xmin) from tab where a=1;");
 
 	# Check that the commit timestamp for the update on the publisher is later than
 	# or equal to the timestamp of the local deletion, as the commit timestamp
 	# should be assigned after marking the DELAY_CHKPT_IN_COMMIT flag.
-	$result = $node_B->safe_psql('postgres',
+	$result = $session_B->query(
 		"SELECT '$pub_ts'::timestamp >= '$sub_ts'::timestamp");
 	is($result, qq(t),
 		"pub UPDATE's timestamp is later than that of sub's DELETE");
@@ -915,7 +907,7 @@ if ($injection_points_supported != 0)
 ###############################################################################
 
 # Create a physical slot
-$node_B->safe_psql('postgres',
+$session_B->query(
 	"SELECT * FROM pg_create_physical_replication_slot('blocker');");
 
 # Add the inactive physical slot to synchronized_standby_slots
@@ -924,22 +916,21 @@ $node_B->append_conf('postgresql.conf',
 $node_B->reload;
 
 # Enable failover to activate the synchronized_standby_slots setting
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB DISABLE;");
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB SET (failover = true);");
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB ENABLE;");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB DISABLE;");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB SET (failover = true);");
+$session_A->query("ALTER SUBSCRIPTION $subname_AB ENABLE;");
 
 # Insert a record
-$node_B->safe_psql('postgres', "INSERT INTO tab VALUES (5, 5);");
+$session_B->query("INSERT INTO tab VALUES (5, 5);");
 
 # Advance the xid on Node A to trigger the next cycle of oldest_nonremovable_xid
 # advancement.
-$node_A->safe_psql('postgres', "SELECT txid_current() + 1;");
+$session_A->query("SELECT txid_current() + 1;");
 
 $log_offset = -s $node_A->logfile;
 
 # Set max_retention_duration to a minimal value to initiate retention stop.
-$node_A->safe_psql('postgres',
+$session_A->query(
 	"ALTER SUBSCRIPTION $subname_AB SET (max_retention_duration = 1);");
 
 # Confirm that the retention is stopped
@@ -947,13 +938,12 @@ $node_A->wait_for_log(
 	qr/logical replication worker for subscription "tap_sub_a_b" has stopped retaining the information for detecting conflicts/,
 	$log_offset);
 
-ok( $node_A->poll_query_until(
-		'postgres',
+ok( $session_A->poll_query_until(
 		"SELECT xmin IS NULL from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the xmin value of slot 'pg_conflict_detection' is invalid on Node A");
 
-$result = $node_A->safe_psql('postgres',
+$result = $session_A->query(
 	"SELECT subretentionactive FROM pg_subscription WHERE subname='$subname_AB';"
 );
 is($result, qq(f), 'retention is inactive');
@@ -966,7 +956,7 @@ is($result, qq(f), 'retention is inactive');
 $log_offset = -s $node_A->logfile;
 
 # Set max_retention_duration to 0
-$node_A->safe_psql('postgres',
+$session_A->query(
 	"ALTER SUBSCRIPTION $subname_AB SET (max_retention_duration = 0);");
 
 # Drop the physical slot and reset the synchronized_standby_slots setting. We
@@ -974,8 +964,7 @@ $node_A->safe_psql('postgres',
 # results in the test as the resumption becomes possible immediately after
 # resetting synchronized_standby_slots, due to the smaller max_retention_duration
 # value of 1ms.
-$node_B->safe_psql('postgres',
-	"SELECT * FROM pg_drop_replication_slot('blocker');");
+$session_B->query("SELECT * FROM pg_drop_replication_slot('blocker');");
 $node_B->adjust_conf('postgresql.conf', 'synchronized_standby_slots', "''");
 $node_B->reload;
 
@@ -985,13 +974,12 @@ $node_A->wait_for_log(
 .*DETAIL:.* Retention is re-enabled because max_retention_duration has been set to unlimited.*/,
 	$log_offset);
 
-ok( $node_A->poll_query_until(
-		'postgres',
+ok( $session_A->poll_query_until(
 		"SELECT xmin IS NOT NULL from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the xmin value of slot 'pg_conflict_detection' is valid on Node A");
 
-$result = $node_A->safe_psql('postgres',
+$result = $session_A->query(
 	"SELECT subretentionactive FROM pg_subscription WHERE subname='$subname_AB';"
 );
 is($result, qq(t), 'retention is active');
@@ -1008,7 +996,7 @@ is($result, qq(t), 'retention is active');
 ###############################################################################
 
 # Create a second database on node B, with the same table.
-$node_B->safe_psql('postgres', "CREATE DATABASE dbb");
+$session_B->query("CREATE DATABASE dbb");
 $node_B->safe_psql('dbb', "CREATE TABLE tab (a int PRIMARY KEY, b int)");
 
 # Hold a transaction with an assigned transaction ID open in dbb, pinning its
@@ -1024,9 +1012,8 @@ $dbb_session->query_safe(
 # wait for the slot's xmin to advance past it. Only the apply worker in the
 # postgres database drives the slot's xmin here, and postgres has no old
 # transaction running.
-$next_xid = $node_B->safe_psql('postgres', "SELECT txid_current() + 1");
-ok( $node_B->poll_query_until(
-		'postgres',
+$next_xid = $session_B->query("SELECT txid_current() + 1");
+ok( $session_B->poll_query_until(
 		"SELECT xmin::text::bigint >= $next_xid FROM pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"slot xmin advanced past the transaction ID pinned in dbb");
@@ -1043,8 +1030,7 @@ $node_B->safe_psql(
 $node_B->wait_for_subscription_sync($node_A, $subname_BA2, 'dbb');
 
 # The slot's xmin must regress to the horizon pinned in dbb.
-ok( $node_B->poll_query_until(
-		'postgres',
+ok( $session_B->poll_query_until(
 		"SELECT xmin::text::bigint < $next_xid FROM pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"slot xmin regressed to the horizon pinned in dbb");
@@ -1054,34 +1040,31 @@ ok( $node_B->poll_query_until(
 $dbb_session->query_safe("COMMIT;");
 ok($dbb_session->quit, 'close pinned session');
 
-$next_xid = $node_B->safe_psql('postgres', "SELECT txid_current() + 1");
-ok( $node_B->poll_query_until(
-		'postgres',
+$next_xid = $session_B->query("SELECT txid_current() + 1");
+ok( $session_B->poll_query_until(
 		"SELECT xmin::text::bigint >= $next_xid FROM pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"slot xmin advances again after the pinned transaction commits");
 
 # Clean up the second database.
 $node_B->safe_psql('dbb', "DROP SUBSCRIPTION $subname_BA2");
-$node_B->safe_psql('postgres', "DROP DATABASE dbb");
+$session_B->query("DROP DATABASE dbb");
 
 ###############################################################################
 # Check that the replication slot pg_conflict_detection is dropped after
 # removing all the subscriptions.
 ###############################################################################
 
-$node_B->safe_psql('postgres', "DROP SUBSCRIPTION $subname_BA");
+$session_B->query("DROP SUBSCRIPTION $subname_BA");
 
-ok( $node_B->poll_query_until(
-		'postgres',
+ok( $session_B->poll_query_until(
 		"SELECT count(*) = 0 FROM pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the slot 'pg_conflict_detection' has been dropped on Node B");
 
-$node_A->safe_psql('postgres', "DROP SUBSCRIPTION $subname_AB");
+$session_A->query("DROP SUBSCRIPTION $subname_AB");
 
-ok( $node_A->poll_query_until(
-		'postgres',
+ok( $session_A->poll_query_until(
 		"SELECT count(*) = 0 FROM pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 	),
 	"the slot 'pg_conflict_detection' has been dropped on Node A");
@@ -1103,7 +1086,7 @@ like(
 # skips catalog and TOAST tables, instead of failing.  Use an isolated database
 # so the bulk move only touches the objects created here.
 ###############################################################################
-$node_subscriber->safe_psql('postgres', "CREATE DATABASE clt_ts_test");
+$session_B->query("CREATE DATABASE clt_ts_test");
 $node_subscriber->safe_psql(
 	'clt_ts_test',
 	"CREATE SUBSCRIPTION sub_ts_test
@@ -1118,8 +1101,7 @@ $node_subscriber->safe_psql('clt_ts_test', "CREATE TABLE user_tbl (i int)");
 my $ts_dir = $node_subscriber->data_dir . '/backup_space';
 mkdir($ts_dir)
   or die "could not create tablespace directory $ts_dir: $!";
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLESPACE backup_space LOCATION '$ts_dir'");
+$session_B->query("CREATE TABLESPACE backup_space LOCATION '$ts_dir'");
 
 # The bulk move succeeds: the user table is relocated while the CLT is skipped.
 $node_subscriber->safe_psql('clt_ts_test',
@@ -1146,8 +1128,8 @@ $node_subscriber->safe_psql('clt_ts_test',
 $node_subscriber->safe_psql('clt_ts_test',
 	"ALTER SUBSCRIPTION sub_ts_test SET (slot_name = NONE)");
 $node_subscriber->safe_psql('clt_ts_test', "DROP SUBSCRIPTION sub_ts_test");
-$node_subscriber->safe_psql('postgres', "DROP DATABASE clt_ts_test");
-$node_subscriber->safe_psql('postgres', "DROP TABLESPACE backup_space");
+$session_B->query("DROP DATABASE clt_ts_test");
+$session_B->query("DROP TABLESPACE backup_space");
 
 ###############################################################################
 # Check that the conflict log table can't be dropped by ALTER SUBSCRIPTION ...
@@ -1155,50 +1137,53 @@ $node_subscriber->safe_psql('postgres', "DROP TABLESPACE backup_space");
 # and has no prepared transactions, nor by DROP SUBSCRIPTION while prepared
 # transactions exist.
 ###############################################################################
-$node_publisher->safe_psql(
-	'postgres', qq[
+$session_A->query(
+	qq[
 	CREATE TABLE tab_2pc (a int PRIMARY KEY);
 	CREATE PUBLICATION pub_2pc FOR TABLE tab_2pc;
 ]);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_2pc (a int PRIMARY KEY)");
+$session_B->query("CREATE TABLE tab_2pc (a int PRIMARY KEY)");
 
 my $appname_2pc = 'sub_2pc';
-$node_subscriber->safe_psql(
-	'postgres',
+$session_B->query(
 	"CREATE SUBSCRIPTION sub_2pc
 	 CONNECTION '$publisher_connstr application_name=$appname_2pc'
 	 PUBLICATION pub_2pc
 	 WITH (two_phase = true, conflict_log_destination = 'table')");
-$node_subscriber->wait_for_subscription_sync($node_publisher, $appname_2pc);
-$node_subscriber->poll_query_until('postgres',
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, $appname_2pc, undef,
+	session => $session_B,
+	publisher_session => $session_A);
+$session_B->poll_query_until(
 	"SELECT subtwophasestate = 'e' FROM pg_subscription WHERE subname = 'sub_2pc'"
 ) or die "Timed out while waiting for two_phase to be enabled";
 
-my $clt_2pc = $node_subscriber->safe_psql('postgres',
+my $clt_2pc = $session_B->query(
 	"SELECT subconflictlogrelid::regclass FROM pg_subscription WHERE subname = 'sub_2pc'"
 );
 
 # Replicate a row, then remove it locally so that the remote DELETE of it
 # raises a delete_missing conflict.
-$node_publisher->safe_psql('postgres', "INSERT INTO tab_2pc VALUES (1)");
-$node_publisher->wait_for_catchup($appname_2pc);
-$node_subscriber->safe_psql('postgres', "DELETE FROM tab_2pc");
+$session_A->query("INSERT INTO tab_2pc VALUES (1)");
+$node_publisher->wait_for_catchup($appname_2pc, undef, undef,
+	session => $session_A);
+$session_B->query("DELETE FROM tab_2pc");
 
-$node_publisher->safe_psql(
-	'postgres', qq[
+$session_A->query(
+	qq[
 	BEGIN;
 	DELETE FROM tab_2pc WHERE a = 1;
 	PREPARE TRANSACTION 'gx_2pc';
 ]);
-$node_publisher->wait_for_catchup($appname_2pc);
+$node_publisher->wait_for_catchup($appname_2pc, undef, undef,
+	session => $session_A);
 
 # The prepared transaction on the subscriber holds the lock taken to record
 # the conflict.
-is( $node_subscriber->safe_psql(
-		'postgres',
-		"SELECT count(*) FROM pg_locks
-		 WHERE relation = '$clt_2pc'::regclass AND pid IS NULL AND granted"),
+is( scalar(
+		$session_B->query(
+			"SELECT count(*) FROM pg_locks
+		 WHERE relation = '$clt_2pc'::regclass AND pid IS NULL AND granted")),
 	'1',
 	'prepared transaction holds a lock on the conflict log table');
 
@@ -1212,8 +1197,8 @@ like(
 );
 
 # Disable the subscription and wait for the apply worker to stop
-$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION sub_2pc DISABLE");
-$node_subscriber->poll_query_until('postgres',
+$session_B->query("ALTER SUBSCRIPTION sub_2pc DISABLE");
+$session_B->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_subscription WHERE subname = 'sub_2pc' AND pid IS NOT NULL"
 ) or die "Timed out while waiting for the apply worker to stop";
 
@@ -1236,42 +1221,47 @@ like(
 
 # Resolve the prepared transaction: commit it on the publisher and let the
 # apply worker apply COMMIT PREPARED.
-$node_publisher->safe_psql('postgres', "COMMIT PREPARED 'gx_2pc'");
-$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION sub_2pc ENABLE");
-$node_subscriber->poll_query_until('postgres',
-	"SELECT count(*) = 0 FROM pg_prepared_xacts")
+$session_A->query("COMMIT PREPARED 'gx_2pc'");
+$session_B->query("ALTER SUBSCRIPTION sub_2pc ENABLE");
+$session_B->poll_query_until("SELECT count(*) = 0 FROM pg_prepared_xacts")
   or die
   "Timed out while waiting for the prepared transaction to be resolved";
-is( $node_subscriber->safe_psql(
-		'postgres',
-		"SELECT count(*) FROM $clt_2pc WHERE conflict_type = 'delete_missing'"
-	),
+is( scalar(
+		$session_B->query(
+			"SELECT count(*) FROM $clt_2pc WHERE conflict_type = 'delete_missing'"
+		)),
 	'1',
 	'conflict recorded by the prepared transaction is committed');
 
 # With the subscription disabled and no prepared transactions, the conflict
 # log table can be dropped.
-$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION sub_2pc DISABLE");
-$node_subscriber->poll_query_until('postgres',
+$session_B->query("ALTER SUBSCRIPTION sub_2pc DISABLE");
+$session_B->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_subscription WHERE subname = 'sub_2pc' AND pid IS NOT NULL"
 ) or die "Timed out while waiting for the apply worker to stop";
-$node_subscriber->safe_psql('postgres',
+$session_B->query(
 	"ALTER SUBSCRIPTION sub_2pc SET (conflict_log_destination = 'log')");
-is( $node_subscriber->safe_psql(
-		'postgres',
-		"SELECT subconflictlogrelid FROM pg_subscription WHERE subname = 'sub_2pc'"
-	),
+is( scalar(
+		$session_B->query(
+			"SELECT subconflictlogrelid FROM pg_subscription WHERE subname = 'sub_2pc'"
+		)),
 	'0',
 	"conflict_log_destination is changed to 'log' for disabled subscription without prepared transactions"
 );
 
 # Clean up
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub_2pc");
-$node_subscriber->safe_psql('postgres', "DROP TABLE tab_2pc");
-$node_publisher->safe_psql(
-	'postgres', qq[
+$session_B->query("DROP SUBSCRIPTION sub_2pc");
+$session_B->query("DROP TABLE tab_2pc");
+$session_A->query(
+	qq[
 	DROP PUBLICATION pub_2pc;
 	DROP TABLE tab_2pc;
 ]);
 
+$session_A->quit;
+$session_B->quit;
+
 done_testing();
+
+
+
