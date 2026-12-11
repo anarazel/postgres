@@ -10,22 +10,14 @@ use Test::More;
 
 # Helper functions to control walreceiver for testing wait conditions.
 # These allow us to stop WAL streaming so waiters block, then resume it.
-my $saved_primary_conninfo;
 
 # Stop the walreceiver on $node by clearing primary_conninfo and waiting
 # until pg_stat_wal_receiver becomes empty.  Used to freeze the
 # walreceiver-tracked positions (writtenUpto, flushedUpto) so a fencepost
-# test can rely on them not advancing.  The previous value is saved for
-# resume_walreceiver().
+# test can rely on them not advancing.
 sub stop_walreceiver
 {
 	my ($node) = @_;
-	$saved_primary_conninfo = $node->safe_psql(
-		'postgres', qq[
-		SELECT pg_catalog.quote_literal(setting)
-		FROM pg_settings
-		WHERE name = 'primary_conninfo';
-	]);
 	$node->safe_psql(
 		'postgres', qq[
 		ALTER SYSTEM SET primary_conninfo = '';
@@ -37,14 +29,14 @@ sub stop_walreceiver
 }
 
 # Restart the walreceiver on $node by restoring primary_conninfo to the
-# value captured by stop_walreceiver() and waiting until walreceiver
-# reconnects.  Must be paired with a prior stop_walreceiver() call.
+# value in postgresql.conf and waiting until walreceiver reconnects.  Must be
+# paired with a prior stop_walreceiver() call.
 sub resume_walreceiver
 {
 	my ($node) = @_;
 	$node->safe_psql(
 		'postgres', qq[
-		ALTER SYSTEM SET primary_conninfo = $saved_primary_conninfo;
+		ALTER SYSTEM RESET primary_conninfo;
 		SELECT pg_reload_conf();
 	]);
 
@@ -849,39 +841,54 @@ for (my $i = 0; $i < 3; $i++)
 # without a walreceiver.  These exercises the replay-position floor in
 # GetCurrentLSNForWaitType().
 #
-# We set up a separate primary with archiving and an archive-only standby
+# We enable archiving on the primary and set up an archive-only standby
 # (has_restoring, no has_streaming), so no walreceiver ever starts and the
 # shared walreceiver positions (writtenUpto, flushedUpto) stay at their
 # zero-initialized values.
+#
+# The streaming standby used in sections 10 to 12 is set up from the same
+# backup.  Those sections need no background WAL during their probes, so
+# disable autovacuum.
+$node_primary->enable_archiving;
+$node_primary->append_conf('postgresql.conf', 'autovacuum = off');
+$node_primary->start;
 
-my $arc_primary = PostgreSQL::Test::Cluster->new('arc_primary');
-$arc_primary->init(has_archiving => 1, allows_streaming => 1);
-$arc_primary->start;
-
-$arc_primary->safe_psql('postgres',
-	"CREATE TABLE arc_test AS SELECT generate_series(1,10) AS a");
+$node_primary->safe_psql(
+	'postgres', qq[
+	CREATE TABLE arc_test AS SELECT generate_series(1,10) AS a;
+	CREATE TABLE rcv_test AS SELECT generate_series(1,10) AS a;
+]);
 
 my $arc_backup_name = 'arc_backup';
-$arc_primary->backup($arc_backup_name);
+$node_primary->backup($arc_backup_name);
+
+# Start the streaming standby right away, so that the primary still has the
+# WAL it needs.  It doesn't need to archive WAL after its promotion in
+# section 12.
+my $rcv_standby = PostgreSQL::Test::Cluster->new('rcv_standby');
+$rcv_standby->init_from_backup($node_primary, $arc_backup_name,
+	has_streaming => 1);
+$rcv_standby->append_conf('postgresql.conf', 'archive_mode = off');
+$rcv_standby->start;
 
 # Generate WAL that will be archived and replayed on the standby.
-$arc_primary->safe_psql('postgres',
+$node_primary->safe_psql('postgres',
 	"INSERT INTO arc_test VALUES (generate_series(11, 20))");
 my $arc_target_lsn =
-  $arc_primary->safe_psql('postgres', "SELECT pg_current_wal_insert_lsn()");
+  $node_primary->safe_psql('postgres', "SELECT pg_current_wal_insert_lsn()");
 
 # Force WAL to be archived by switching segments, then wait for archiving.
-my $arc_segment = $arc_primary->safe_psql('postgres',
+my $arc_segment = $node_primary->safe_psql('postgres',
 	"SELECT pg_walfile_name(pg_current_wal_lsn())");
-$arc_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
-$arc_primary->poll_query_until('postgres',
+$node_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
+$node_primary->poll_query_until('postgres',
 	qq{SELECT last_archived_wal >= '$arc_segment' FROM pg_stat_archiver}, 't')
-  or die "Timed out waiting for WAL archiving on arc_primary";
+  or die "Timed out waiting for WAL archiving on primary";
 
 # Create an archive-only standby: has_restoring but NOT has_streaming.
 # No primary_conninfo means no walreceiver will start.
 my $arc_standby = PostgreSQL::Test::Cluster->new('arc_standby');
-$arc_standby->init_from_backup($arc_primary, $arc_backup_name,
+$arc_standby->init_from_backup($node_primary, $arc_backup_name,
 	has_restoring => 1);
 $arc_standby->start;
 
@@ -926,18 +933,18 @@ ok($output eq "success",
 $arc_standby->safe_psql('postgres', "SELECT pg_wal_replay_pause()");
 
 # Generate more WAL and archive it.
-$arc_primary->safe_psql('postgres',
+$node_primary->safe_psql('postgres',
 	"INSERT INTO arc_test VALUES (generate_series(21, 30))");
 my $arc_target_lsn2 =
-  $arc_primary->safe_psql('postgres', "SELECT pg_current_wal_insert_lsn()");
+  $node_primary->safe_psql('postgres', "SELECT pg_current_wal_insert_lsn()");
 
-my $arc_segment2 = $arc_primary->safe_psql('postgres',
+my $arc_segment2 = $node_primary->safe_psql('postgres',
 	"SELECT pg_walfile_name(pg_current_wal_lsn())");
-$arc_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
-$arc_primary->poll_query_until('postgres',
+$node_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
+$node_primary->poll_query_until('postgres',
 	qq{SELECT last_archived_wal >= '$arc_segment2' FROM pg_stat_archiver},
 	't')
-  or die "Timed out waiting for WAL archiving on arc_primary (round 2)";
+  or die "Timed out waiting for WAL archiving on primary (round 2)";
 
 # Start background waiters.  With replay paused, target > replay, so they
 # will sleep on WaitLatch.  They can only be woken by the replay-loop
@@ -980,7 +987,6 @@ is($arc_flush_session->{stdout},
 	"standby_flush waiter woken by replay on archive-only standby");
 
 $arc_standby->stop;
-$arc_primary->stop;
 
 # 10. Fresh-shmem walreceiver startup (29e7dbf5e4d).
 # RequestXLogStreaming() initializes writtenUpto/flushedUpto to the
@@ -988,36 +994,21 @@ $arc_primary->stop;
 # Restart the standby with the primary stopped, so the walreceiver cannot
 # connect and advance these values past the initial one before we observe it.
 
-my $rcv_primary = PostgreSQL::Test::Cluster->new('rcv_primary');
-$rcv_primary->init(allows_streaming => 1);
-# No background WAL during our probes.
-$rcv_primary->append_conf('postgresql.conf', 'autovacuum = off');
-$rcv_primary->start;
-$rcv_primary->safe_psql('postgres',
-	"CREATE TABLE rcv_test AS SELECT generate_series(1,10) AS a");
-
-my $rcv_backup = 'rcv_backup';
-$rcv_primary->backup($rcv_backup);
-
-my $rcv_standby = PostgreSQL::Test::Cluster->new('rcv_standby');
-$rcv_standby->init_from_backup($rcv_primary, $rcv_backup, has_streaming => 1);
-$rcv_standby->start;
-
 # Switch WAL segments mid-stream so the replay ends mid-segment after the
 # upcoming standby restart.  That guarantees the initial value <
 # final replay LSN.
-$rcv_primary->safe_psql('postgres',
+$node_primary->safe_psql('postgres',
 	"INSERT INTO rcv_test VALUES (generate_series(11, 100))");
-$rcv_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
-$rcv_primary->safe_psql('postgres',
+$node_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
+$node_primary->safe_psql('postgres',
 	"INSERT INTO rcv_test VALUES (generate_series(101, 110))");
-$rcv_primary->wait_for_catchup($rcv_standby);
+$node_primary->wait_for_catchup($rcv_standby);
 
 # Restart the standby with the primary down: WalRcvData is initialized, but
 # the walreceiver cannot connect and update writtenUpto/flushedUpto.  So,
 # the initial flushedUpto stays observable via pg_last_wal_receive_lsn().
 $rcv_standby->stop;
-$rcv_primary->stop;
+$node_primary->stop;
 $rcv_standby->start;
 
 $rcv_standby->poll_query_until('postgres',
@@ -1064,14 +1055,14 @@ foreach my $rcv_mode ('standby_write', 'standby_flush')
 		"$rcv_mode succeeds for already-replayed LSN after standby restart");
 }
 
-# Restore primary and resume replay so section 11 can reuse the clusters.
+# Restore primary and resume replay so section 11 can reuse the nodes.
 # Generate fresh WAL after reconnecting so the walreceiver advances its
 # flush position past the replay position before we freeze both frontiers.
 $rcv_standby->safe_psql('postgres', "SELECT pg_wal_replay_resume()");
-$rcv_primary->start;
-$rcv_primary->safe_psql('postgres',
+$node_primary->start;
+$node_primary->safe_psql('postgres',
 	"INSERT INTO rcv_test VALUES (generate_series(111, 120))");
-$rcv_primary->wait_for_catchup($rcv_standby);
+$node_primary->wait_for_catchup($rcv_standby);
 
 # 11. Off-by-one boundary checks for the wait predicate target <=
 # currentLSN.  Stop the walreceiver before pausing replay (stopping
@@ -1104,9 +1095,9 @@ for (my $attempt = 0;; $attempt++)
 	  if $attempt >= 10;
 	$rcv_standby->safe_psql('postgres', "SELECT pg_wal_replay_resume()");
 	resume_walreceiver($rcv_standby);
-	$rcv_primary->safe_psql('postgres',
+	$node_primary->safe_psql('postgres',
 		"SELECT pg_logical_emit_message(false, 'p', 'x', true)");
-	$rcv_primary->wait_for_catchup($rcv_standby);
+	$node_primary->wait_for_catchup($rcv_standby);
 }
 
 # 11a. standby_replay exact fencepost.  The replay position is frozen, so this
@@ -1134,7 +1125,7 @@ check_wait_for_lsn_fencepost($rcv_standby, 'standby_flush', $flush_lsn,
 # guaranteed to sleep at replay_lsn_plus regardless of whether
 # flush_lsn > replay_lsn.  Then resume replay and restart the
 # walreceiver to deliver new WAL.
-$rcv_primary->safe_psql('postgres',
+$node_primary->safe_psql('postgres',
 	"INSERT INTO rcv_test VALUES (generate_series(200, 210))");
 
 my $boundary_session = $rcv_standby->background_psql('postgres');
@@ -1162,18 +1153,18 @@ is($boundary_session->{stdout},
 SKIP:
 {
 	skip 'Required test extension is not installed', 2
-	  unless $rcv_primary->check_extension('test_wait_lsn');
+	  unless $node_primary->check_extension('test_wait_lsn');
 
-	$rcv_primary->safe_psql('postgres', 'CREATE EXTENSION test_wait_lsn');
-	$rcv_primary->wait_for_catchup($rcv_standby);
+	$node_primary->safe_psql('postgres', 'CREATE EXTENSION test_wait_lsn');
+	$node_primary->wait_for_catchup($rcv_standby);
 
 	# Stop streaming before generating the target.  This keeps both the
 	# walreceiver write position and the replay position below the target.
 	stop_walreceiver($rcv_standby);
-	$rcv_primary->safe_psql('postgres', 'INSERT INTO rcv_test VALUES (300)');
+	$node_primary->safe_psql('postgres', 'INSERT INTO rcv_test VALUES (300)');
 	# Take the target from the flush LSN, like section 1 does: the checks below
 	# compare the registered waiter with the target exactly.
-	my $stale_target = $rcv_primary->safe_psql('postgres',
+	my $stale_target = $node_primary->safe_psql('postgres',
 		'SELECT pg_current_wal_flush_lsn()');
 
 	# Keep WAIT FOR untimed.  After streaming resumes below, its own timeout
@@ -1262,10 +1253,10 @@ SKIP:
 my $past_header_lsn;
 for (my $attempt = 0; $attempt < 10 && !defined($past_header_lsn); $attempt++)
 {
-	$rcv_primary->safe_psql('postgres',
+	$node_primary->safe_psql('postgres',
 		"SELECT pg_logical_emit_message(false, 'p', 'x', false)");
-	$rcv_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
-	my $lsns = $rcv_primary->safe_psql(
+	$node_primary->safe_psql('postgres', "SELECT pg_switch_wal()");
+	my $lsns = $node_primary->safe_psql(
 		'postgres', qq[
 		SELECT insert_lsn, flush_lsn
 		FROM (SELECT pg_current_wal_insert_lsn() AS insert_lsn,
@@ -1306,7 +1297,7 @@ ok(defined($past_header_lsn),
   or die "could not make the last WAL record end at a segment boundary";
 
 # The timeout only bounds the failure case; the targets are reached already.
-is( $rcv_primary->safe_psql(
+is( $node_primary->safe_psql(
 		'postgres', qq[
 		WAIT FOR LSN '$past_header_lsn'
 			WITH (MODE 'primary_flush', timeout '3s', no_throw);
@@ -1325,45 +1316,36 @@ foreach my $mode ('standby_replay', 'standby_write', 'standby_flush')
 		"$mode: target past a page header is reached at the boundary");
 }
 
-$rcv_standby->stop;
-$rcv_primary->stop;
-
 # 12. Timeline switch on a cascade standby.  A WAIT FOR LSN waiter on
 # a cascade standby must survive its upstream's promotion: the
 # cascade walreceiver reconnects on the new timeline and replay
 # continues across the boundary.
+#
+# Reuse the primary, and rcv_standby as the cascade's upstream, after
+# unfreezing the latter.
+$rcv_standby->safe_psql('postgres', "SELECT pg_wal_replay_resume()");
+resume_walreceiver($rcv_standby);
 
-my $tl_primary = PostgreSQL::Test::Cluster->new('tl_primary');
-$tl_primary->init(allows_streaming => 1);
-$tl_primary->append_conf('postgresql.conf', 'autovacuum = off');
-$tl_primary->start;
-$tl_primary->safe_psql('postgres',
+$node_primary->safe_psql('postgres',
 	"CREATE TABLE tl_test AS SELECT generate_series(1, 10) AS a");
 
-my $tl_backup = 'tl_backup';
-$tl_primary->backup($tl_backup);
-
-my $tl_standby1 = PostgreSQL::Test::Cluster->new('tl_standby1');
-$tl_standby1->init_from_backup($tl_primary, $tl_backup, has_streaming => 1);
-$tl_standby1->start;
-
-# standby2 cascades from standby1.
+# standby2 cascades from rcv_standby.
 my $tl_backup2 = 'tl_backup2';
-$tl_standby1->backup($tl_backup2);
+$rcv_standby->backup($tl_backup2);
 
 my $tl_standby2 = PostgreSQL::Test::Cluster->new('tl_standby2');
-$tl_standby2->init_from_backup($tl_standby1, $tl_backup2, has_streaming => 1);
+$tl_standby2->init_from_backup($rcv_standby, $tl_backup2, has_streaming => 1);
 $tl_standby2->start;
 
-$tl_primary->safe_psql('postgres',
+$node_primary->safe_psql('postgres',
 	"INSERT INTO tl_test VALUES (generate_series(11, 20))");
-$tl_primary->wait_for_catchup($tl_standby1);
-$tl_standby1->wait_for_catchup($tl_standby2);
+$node_primary->wait_for_catchup($rcv_standby);
+$rcv_standby->wait_for_catchup($tl_standby2);
 
 # Target LSN well past current insert LSN, so reaching it requires
 # WAL produced on the new timeline.  Pause replay on standby2 to
 # guarantee the waiter is asleep when the switch happens.
-my $tl_target = $tl_primary->safe_psql('postgres',
+my $tl_target = $node_primary->safe_psql('postgres',
 	"SELECT (pg_current_wal_insert_lsn() + 65536)::text");
 
 $tl_standby2->safe_psql('postgres', "SELECT pg_wal_replay_pause()");
@@ -1383,12 +1365,12 @@ $tl_standby2->poll_query_until('postgres',
 	"SELECT count(*) > 0 FROM pg_stat_activity WHERE wait_event = 'WaitForWalReplay'"
 ) or die "Cascade waiter did not sleep before promotion";
 
-# Promote standby1 to TLI 2; produce enough WAL on the new timeline
+# Promote rcv_standby to TLI 2; produce enough WAL on the new timeline
 # to push past tl_target and force a segment switch.
-$tl_standby1->promote;
-$tl_standby1->safe_psql('postgres',
+$rcv_standby->promote;
+$rcv_standby->safe_psql('postgres',
 	"INSERT INTO tl_test VALUES (generate_series(21, 1020))");
-$tl_standby1->safe_psql('postgres', "SELECT pg_switch_wal()");
+$rcv_standby->safe_psql('postgres', "SELECT pg_switch_wal()");
 
 $tl_standby2->safe_psql('postgres', "SELECT pg_wal_replay_resume()");
 
@@ -1403,8 +1385,8 @@ is($tl_session->{stdout}, 'success',
 );
 
 $tl_standby2->stop;
-$tl_standby1->stop;
-$tl_primary->stop;
+$rcv_standby->stop;
+$node_primary->stop;
 
 # This final test needs an injection-point-enabled build.  Earlier test nodes
 # have already been stopped, so check the extensions on its dedicated node.
