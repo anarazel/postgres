@@ -67,7 +67,7 @@ sub check_wait_for_lsn_fencepost
 	foreach my $case (
 		[ $current_lsn, 'success', 'target == current succeeds', '5s' ],
 		[ $lsn_minus, 'success', 'target == current - 1 succeeds', '5s' ],
-		[ $lsn_plus, 'timeout', 'target == current + 1 times out', '500ms' ])
+		[ $lsn_plus, 'timeout', 'target == current + 1 times out', '100ms' ])
 	{
 		my ($target_lsn, $expected, $desc, $timeout) = @$case;
 		my $output = $node->safe_psql(
@@ -204,7 +204,7 @@ $node_standby->safe_psql('postgres',
 	"WAIT FOR LSN '${lsn2}' WITH (timeout '10ms');");
 $node_standby->psql(
 	'postgres',
-	"WAIT FOR LSN '${lsn3}' WITH (timeout '1000ms');",
+	"WAIT FOR LSN '${lsn3}' WITH (timeout '10ms');",
 	stderr => \$stderr);
 ok( $stderr =~ /timed out while waiting for target LSN/,
 	"get timeout on waiting for unreachable LSN");
