@@ -834,6 +834,19 @@ jobs:
       - name: Disable Spotlight indexing
         run: sudo mdutil -a -i off
 
+      # TESTING: see whether fseventsd's logging of file system changes
+      # affects the runtime.  A no_log file in a volume's .fseventsd directory
+      # disables the logging, fseventsd is restarted to pick that up.
+      - name: Disable fseventsd logging
+        continue-on-error: true
+        run: |
+          sudo mkdir -p /System/Volumes/Data/.fseventsd
+          sudo touch /System/Volumes/Data/.fseventsd/no_log
+          sudo killall fseventsd
+          sleep 2
+          pgrep -l fseventsd
+          sudo ls -la /System/Volumes/Data/.fseventsd
+
       # The resource monitor needs psutil.  Install it into the runner's own
       # python, to start monitoring before installing the dependencies.
       - &pip_install_psutil_step
