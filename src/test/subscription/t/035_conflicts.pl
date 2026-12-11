@@ -27,12 +27,12 @@ $node_subscriber->append_conf('postgresql.conf',
 $node_subscriber->start;
 
 # Create a table on publisher
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE conf_tab (a int PRIMARY KEY, b int UNIQUE, c int UNIQUE);");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE conf_tab (a int PRIMARY KEY, b int UNIQUE, c int UNIQUE);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE conf_tab_2 (a int PRIMARY KEY, b int UNIQUE, c int UNIQUE);"
-);
+	CREATE TABLE conf_tab_2 (a int PRIMARY KEY, b int UNIQUE, c int UNIQUE);
+));
 
 # Create same table on subscriber
 $node_subscriber->safe_psql('postgres',
@@ -404,10 +404,13 @@ ok( $node_A->poll_query_until(
 # enforce sequential scanning of the table.
 $node_A->safe_psql('postgres', "ALTER TABLE tab REPLICA IDENTITY FULL");
 $node_B->safe_psql('postgres', "ALTER TABLE tab REPLICA IDENTITY FULL");
-$node_A->safe_psql('postgres', "ALTER TABLE tab DROP CONSTRAINT tab_pkey;");
+$node_A->safe_psql(
+	'postgres', qq(
+	ALTER TABLE tab DROP CONSTRAINT tab_pkey;
 
-# Disable the logical replication from node B to node A
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB DISABLE");
+	-- Disable the logical replication from node B to node A
+	ALTER SUBSCRIPTION $subname_AB DISABLE;
+));
 
 # Wait for the apply worker to stop
 $node_A->poll_query_until('postgres',
@@ -617,9 +620,11 @@ like(
 # Clean up
 $node_B->safe_psql('postgres',
 	"ALTER PUBLICATION tap_pub_B DROP TABLE tab_defer");
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
-$node_A->safe_psql('postgres', "DROP TABLE tab_defer");
+$node_A->safe_psql(
+	'postgres', qq(
+	ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION;
+	DROP TABLE tab_defer;
+));
 $node_B->safe_psql('postgres', "DROP TABLE tab_defer");
 
 ###############################################################################
@@ -651,13 +656,12 @@ $node_B->safe_psql(
 # Subscriber table with the lossy replica identity index. The index is
 # created before the conflict detection slot's xmin is pinned below, so that
 # it can be used to find deleted tuples.
-$node_A->safe_psql('postgres',
-	"CREATE TABLE tab_mr (id int4multirange, valid_at daterange, v int, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))"
-);
+$node_A->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab_mr (id int4multirange, valid_at daterange, v int, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS));
 
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION WITH (copy_data = false)"
-);
+	ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION WITH (copy_data = false);
+));
 $node_A->wait_for_subscription_sync($node_B, $subname_AB);
 
 # Pin the conflict detection slot's xmin: hold an open transaction with an
@@ -715,9 +719,11 @@ $holder->query_safe('COMMIT');
 ok($holder->quit, 'release the pinned transaction');
 $node_B->safe_psql('postgres',
 	"ALTER PUBLICATION tap_pub_B DROP TABLE tab_mr");
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION");
-$node_A->safe_psql('postgres', "DROP TABLE tab_mr");
+$node_A->safe_psql(
+	'postgres', qq(
+	ALTER SUBSCRIPTION $subname_AB REFRESH PUBLICATION;
+	DROP TABLE tab_mr;
+));
 $node_B->safe_psql('postgres', "DROP TABLE tab_mr");
 
 ###############################################################################
@@ -921,10 +927,12 @@ $node_B->append_conf('postgresql.conf',
 $node_B->reload;
 
 # Enable failover to activate the synchronized_standby_slots setting
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB DISABLE;");
-$node_A->safe_psql('postgres',
-	"ALTER SUBSCRIPTION $subname_AB SET (failover = true);");
-$node_A->safe_psql('postgres', "ALTER SUBSCRIPTION $subname_AB ENABLE;");
+$node_A->safe_psql(
+	'postgres', qq(
+	ALTER SUBSCRIPTION $subname_AB DISABLE;
+	ALTER SUBSCRIPTION $subname_AB SET (failover = true);
+	ALTER SUBSCRIPTION $subname_AB ENABLE;
+));
 
 # Insert a record
 $node_B->safe_psql('postgres', "INSERT INTO tab VALUES (5, 5);");
@@ -1102,14 +1110,15 @@ like(
 ###############################################################################
 $node_subscriber->safe_psql('postgres', "CREATE DATABASE clt_ts_test");
 $node_subscriber->safe_psql(
-	'clt_ts_test',
-	"CREATE SUBSCRIPTION sub_ts_test
+	'clt_ts_test', qq(
+	CREATE SUBSCRIPTION sub_ts_test
 	     CONNECTION 'dbname=nonexistent'
 	     PUBLICATION pub
-	     WITH (connect=false, conflict_log_destination='table')");
+	     WITH (connect=false, conflict_log_destination='table');
 
-# A plain user table that should be moved, alongside the CLT that must not be.
-$node_subscriber->safe_psql('clt_ts_test', "CREATE TABLE user_tbl (i int)");
+	-- A plain user table that should be moved, alongside the CLT that must not be.
+	CREATE TABLE user_tbl (i int);
+));
 
 # Create a tablespace backed by a directory inside the data dir.
 my $ts_dir = $node_subscriber->data_dir . '/backup_space';
@@ -1138,13 +1147,17 @@ is( $node_subscriber->safe_psql(
 
 # Cleanup.  The subscription has no real publisher connection, so detach its
 # slot before dropping it.
-$node_subscriber->safe_psql('clt_ts_test',
-	"ALTER SUBSCRIPTION sub_ts_test DISABLE");
-$node_subscriber->safe_psql('clt_ts_test',
-	"ALTER SUBSCRIPTION sub_ts_test SET (slot_name = NONE)");
-$node_subscriber->safe_psql('clt_ts_test', "DROP SUBSCRIPTION sub_ts_test");
-$node_subscriber->safe_psql('postgres', "DROP DATABASE clt_ts_test");
-$node_subscriber->safe_psql('postgres', "DROP TABLESPACE backup_space");
+$node_subscriber->safe_psql(
+	'clt_ts_test', qq(
+	ALTER SUBSCRIPTION sub_ts_test DISABLE;
+	ALTER SUBSCRIPTION sub_ts_test SET (slot_name = NONE);
+	DROP SUBSCRIPTION sub_ts_test;
+));
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP DATABASE clt_ts_test;
+	DROP TABLESPACE backup_space;
+));
 
 ###############################################################################
 # Check that the conflict log table can't be dropped by ALTER SUBSCRIPTION ...
@@ -1263,8 +1276,11 @@ is( $node_subscriber->safe_psql(
 );
 
 # Clean up
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub_2pc");
-$node_subscriber->safe_psql('postgres', "DROP TABLE tab_2pc");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION sub_2pc;
+	DROP TABLE tab_2pc;
+));
 $node_publisher->safe_psql(
 	'postgres', qq[
 	DROP PUBLICATION pub_2pc;
