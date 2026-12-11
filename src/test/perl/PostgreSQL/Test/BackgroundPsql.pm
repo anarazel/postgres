@@ -228,7 +228,8 @@ sub reconnect_and_clear
 
 Executes a query in the current session and returns the output in scalar
 context and (output, error) in list context where error is 1 in case there
-was output generated on stderr when executing the query.
+was output generated on stderr when executing the query.  Afterwards,
+$session->{stderr} contains the query's output on stderr.
 
 By default, the query and its results are printed to the test output. This
 can be disabled by passing the keyword parameter verbose => false.
@@ -250,6 +251,9 @@ sub query
 	  unless !$params{verbose};
 
 	$self->{timeout}->start() if (defined($self->{query_timer_restart}));
+
+	# Only report this query's output on stderr.
+	$self->{stderr} = '';
 
 	# Feed the query to psql's stdin, followed by \n (so psql processes the
 	# line), by a ; (so that psql issues the query, if it doesn't include a ;
@@ -343,6 +347,7 @@ sub query_until
 	local $Test::Builder::Level = $Test::Builder::Level + 1;
 
 	$self->{timeout}->start() if (defined($self->{query_timer_restart}));
+	$self->{stderr} = '';
 	$self->{stdin} .= $query;
 
 	pump_until($self->{run}, $self->{timeout}, \$self->{stdout}, $until);
