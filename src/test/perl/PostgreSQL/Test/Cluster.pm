@@ -2908,7 +2908,7 @@ sub _poll_in_session
 	# \watch's m[in_rows] option was added in 17
 	return (undef, undef) if $self->pg_version < 17;
 
-	local %ENV = $self->_get_env();
+	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
 
 	# The query needs to return a single row containing true, as with
 	# poll_query_until().  Each unsuccessful attempt outputs a line, the first
@@ -2931,7 +2931,7 @@ SELECT 'waiting' WHERE NOT (
 		'--dbname' => $self->connstr($dbname)
 	];
 	my ($stdout, $stderr);
-	my $ok = IPC::Run::run $cmd,
+	my $ok = PostgreSQL::Test::Utils::run_capture $cmd,
 	  '<' => \$script,
 	  '>' => \$stdout,
 	  '2>' => \$stderr;
