@@ -205,12 +205,11 @@ command_fails(
 	],
 	'subscriber data directory is not a copy of the source database cluster');
 
-# Set up node C as standby linking to node S
-$node_s->backup('backup_2');
+# Set up node C as standby linking to node S.  As node S is a copy of node P,
+# a copy of node P's backup will do.
 my $node_c = PostgreSQL::Test::Cluster->new('node_c');
-$node_c->init_from_backup($node_s, 'backup_2', has_streaming => 1);
-$node_c->adjust_conf('postgresql.conf', 'primary_slot_name', undef);
-$node_c->set_standby_mode();
+$node_c->init_from_backup($node_p, 'backup_1');
+$node_c->enable_streaming($node_s);
 
 # Run pg_createsubscriber on node C (P -> S -> C)
 command_fails(
