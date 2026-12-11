@@ -847,6 +847,19 @@ jobs:
           mkdir -p $HOME/cores
           sudo sysctl kern.corefile="$HOME/cores/core.%P"
 
+      # Experiment: see whether atime updates and synchronous writes affect
+      # the runtime.  Determine the mount points of the directories used by
+      # the build and the tests, rather than assuming them.
+      - name: Remount with noatime,defwrite
+        run: |
+          mount
+          for dir in "$GITHUB_WORKSPACE" "$TMPDIR"; do
+            df -P "$dir" | awk 'NR == 2 {print $6}'
+          done | sort -u | while read -r mp; do
+            sudo mount -v -u -o noatime,defwrite "$mp"
+          done
+          mount
+
       - name: "Macports: Compute cache key"
         id: mp-key
         run: |
