@@ -80,9 +80,6 @@ $node_publisher->safe_psql(
 	DROP TABLE tab1;
 ));
 
-$node_publisher->stop('fast');
-$node_subscriber->stop('fast');
-
 
 # Handling of temporary and unlogged tables with FOR ALL TABLES publications
 
@@ -91,13 +88,6 @@ $node_subscriber->stop('fast');
 # would still check in that case that such a table has a replica
 # identity set before accepting updates.  If it did not it would cause
 # an error when an update was attempted.
-
-$node_publisher->rotate_logfile();
-$node_publisher->start();
-
-# Although we don't use node_subscriber in this test, keep its logfile
-# name in step with node_publisher for later tests.
-$node_subscriber->rotate_logfile();
 
 $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION pub FOR ALL TABLES");
@@ -118,8 +108,6 @@ is( $node_publisher->psql(
 
 # Again, drop replication state but not tables.
 $node_publisher->safe_psql('postgres', "DROP PUBLICATION pub");
-
-$node_publisher->stop('fast');
 
 
 # Bug #16643 - https://postgr.es/m/16643-eaadeb2a1a58d28c@postgresql.org
@@ -178,12 +166,6 @@ is($node_twoways->safe_psql('d2', "SELECT count(f) FROM t2"),
 my $node_pub = $node_publisher;
 my $node_pub_sub = $node_twoways;
 my $node_sub = $node_subscriber;
-
-$node_publisher->rotate_logfile();
-$node_publisher->start();
-
-$node_subscriber->rotate_logfile();
-$node_subscriber->start();
 
 # Create the tables in all nodes.
 $node_pub->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
@@ -373,16 +355,9 @@ is( $result, qq(1
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_sch");
 $node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_sch");
 
-$node_publisher->stop('fast');
-$node_subscriber->stop('fast');
 
 # The bug was that when the REPLICA IDENTITY FULL is used with dropped
 # we fail to apply updates and deletes
-$node_publisher->rotate_logfile();
-$node_publisher->start();
-
-$node_subscriber->rotate_logfile();
-$node_subscriber->start();
 
 $node_publisher->safe_psql(
 	'postgres', qq(
@@ -424,18 +399,10 @@ is( $node_subscriber->safe_psql(
 	qq(1),
 	'replication with RI FULL and dropped columns');
 
-$node_publisher->stop('fast');
-$node_subscriber->stop('fast');
 
 # The bug was that pgoutput was incorrectly replacing missing attributes in
 # tuples with NULL. This could result in incorrect replication with
 # `REPLICA IDENTITY FULL`.
-
-$node_publisher->rotate_logfile();
-$node_publisher->start();
-
-$node_subscriber->rotate_logfile();
-$node_subscriber->start();
 
 # Set up a table with schema `(a int, b bool)` where the `b` attribute is
 # missing for one row due to the `ALTER TABLE ... ADD COLUMN ... DEFAULT`
@@ -515,20 +482,12 @@ like(
 	qr/ERROR:  library "regress" may not be used as an output plugin/,
 	'loading unblessed output plugin fails: stderr');
 
-$node_publisher->stop('fast');
-$node_subscriber->stop('fast');
 
 # The bug was that when an ERROR was caught and handled by a (PL/pgSQL)
 # function, the apply worker reset the replication origin but continued
 # processing subsequent changes. So, we fail to update the replication origin
 # during further apply operations. This can lead to the apply worker requesting
 # the changes that have been applied again after restarting.
-
-$node_publisher->rotate_logfile();
-$node_publisher->start();
-
-$node_subscriber->rotate_logfile();
-$node_subscriber->start();
 
 # Set up a publication with a table
 $node_publisher->safe_psql(
@@ -592,8 +551,6 @@ $result = $node_subscriber->safe_psql('postgres',
 is($result, 't',
 	'remote_lsn has advanced for apply worker raising an exception');
 
-$node_publisher->stop('fast');
-$node_subscriber->stop('fast');
 
 # BUG #18988
 # The bug happened due to a self-deadlock between the DROP SUBSCRIPTION
@@ -603,8 +560,6 @@ $node_subscriber->stop('fast');
 # initialized.
 #
 # The bug is fixed by reducing the lock-level during DROP SUBSCRIPTION.
-$node_publisher->start();
-
 $publisher_connstr = $node_publisher->connstr . ' dbname=regress_db';
 $node_publisher->safe_psql(
 	'postgres', qq(
@@ -623,16 +578,12 @@ like(
 
 $node_publisher->safe_psql('postgres', "DROP DATABASE regress_db");
 
-$node_publisher->stop('fast');
 
 # https://postgr.es/m/19c7623e882.4080fd5426212.311756747309556767%40zohocorp.com
 
 # The bug was that when an ERROR was raised while processing an INSERT ... ON
 # CONFLICT statement, the decoded change misses to be free'd. This can cause an
 # assertion failure if enabled.
-
-$node_publisher->rotate_logfile();
-$node_publisher->start();
 
 # Create a publication with the zero-division row filter. It always throws an
 # ERROR before publishing changes, when the filter is evaluated.
@@ -670,15 +621,6 @@ $node_publisher->safe_psql(
 	DROP PUBLICATION pub_rowfilter_error;
 	DROP TABLE tab_upsert;
 ));
-
-$node_publisher->stop('fast');
-
-# Start clusters for tests with injection points. Rotate log files for making
-# debugging easier.
-$node_publisher->rotate_logfile();
-$node_publisher->start;
-$node_subscriber->rotate_logfile();
-$node_subscriber->start;
 
 SKIP:
 {
@@ -781,16 +723,8 @@ DROP TABLE tab_target_rel1, tab_target_rel2, tab_target_rel3,
            tab_target_rel4;
 	});
 
-	$node_publisher->stop('fast');
-	$node_subscriber->stop('fast');
-
 	# Test that ALTER SUBSCRIPTION ... REFRESH PUBLICATION skips a subscribed
 	# relation that is dropped concurrently during the refresh.
-
-	$node_publisher->rotate_logfile();
-	$node_publisher->start;
-	$node_subscriber->rotate_logfile();
-	$node_subscriber->start;
 
 	# Subscribe to a table and a sequence.
 	$node_publisher->safe_psql(
