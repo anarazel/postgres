@@ -53,7 +53,6 @@ get_control_data(ClusterInfo *cluster)
 	bool		got_align = false;
 	bool		got_blocksz = false;
 	bool		got_largesz = false;
-	bool		got_walsz = false;
 	bool		got_walseg = false;
 	bool		got_ident = false;
 	bool		got_index = false;
@@ -354,17 +353,6 @@ get_control_data(ClusterInfo *cluster)
 			cluster->controldata.largesz = str2uint(p);
 			got_largesz = true;
 		}
-		else if ((p = strstr(bufin, "WAL block size:")) != NULL)
-		{
-			p = strchr(p, ':');
-
-			if (p == NULL || strlen(p) <= 1)
-				pg_fatal("%d: controldata retrieval problem", __LINE__);
-
-			p++;				/* remove ':' char */
-			cluster->controldata.walsz = str2uint(p);
-			got_walsz = true;
-		}
 		else if ((p = strstr(bufin, "Bytes per WAL segment:")) != NULL)
 		{
 			p = strchr(p, ':');
@@ -526,7 +514,7 @@ get_control_data(ClusterInfo *cluster)
 		!got_oldestmulti ||
 		!got_mxoff || (!live_check && !got_nextxlogfile) ||
 		!got_float8_pass_by_value || !got_align || !got_blocksz ||
-		!got_largesz || !got_walsz || !got_walseg || !got_ident ||
+		!got_largesz || !got_walseg || !got_ident ||
 		!got_index || !got_toast ||
 		!got_large_object ||
 		!got_date_is_int || !got_data_checksum_version ||
@@ -572,9 +560,6 @@ get_control_data(ClusterInfo *cluster)
 
 		if (!got_largesz)
 			pg_log(PG_REPORT, "  large relation segment size");
-
-		if (!got_walsz)
-			pg_log(PG_REPORT, "  WAL block size");
 
 		if (!got_walseg)
 			pg_log(PG_REPORT, "  WAL segment size");
@@ -625,9 +610,6 @@ check_control_data(ControlData *oldctrl,
 
 	if (oldctrl->largesz == 0 || oldctrl->largesz != newctrl->largesz)
 		pg_fatal("old and new pg_controldata maximum relation segment sizes are invalid or do not match");
-
-	if (oldctrl->walsz == 0 || oldctrl->walsz != newctrl->walsz)
-		pg_fatal("old and new pg_controldata WAL block sizes are invalid or do not match");
 
 	if (oldctrl->walseg == 0 || oldctrl->walseg != newctrl->walseg)
 		pg_fatal("old and new pg_controldata WAL segment sizes are invalid or do not match");

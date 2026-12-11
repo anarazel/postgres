@@ -225,7 +225,6 @@ typedef struct
 	uint32		align;
 	uint32		blocksz;
 	uint32		largesz;
-	uint32		walsz;
 	uint32		walseg;
 	uint32		ident;
 	uint32		index;
