@@ -182,245 +182,132 @@ $node_subscriber->safe_psql('postgres', "DROP SCHEMA schema_rf_x");
 # Testcase start: FOR TABLE with row filter publications
 
 # setup structure on publisher
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_1 (a int primary key, b text)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_1 REPLICA IDENTITY FULL;");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_2 (c int primary key)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_3 (a int primary key, b boolean)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_4 (c int primary key)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_partitioned (a int primary key, b integer) PARTITION BY RANGE(a)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_less_10k (LIKE tab_rowfilter_partitioned)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_less_10k FOR VALUES FROM (MINVALUE) TO (10000)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_greater_10k (LIKE tab_rowfilter_partitioned)"
-);
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_greater_10k FOR VALUES FROM (10000) TO (MAXVALUE)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_partitioned_2 (a int primary key, b integer) PARTITION BY RANGE(a)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_partition (LIKE tab_rowfilter_partitioned_2)"
-);
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_partitioned_2 ATTACH PARTITION tab_rowfilter_partition DEFAULT"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_toast (a text NOT NULL, b text NOT NULL)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_toast ALTER COLUMN a SET STORAGE EXTERNAL");
-$node_publisher->safe_psql('postgres',
-	"CREATE UNIQUE INDEX tab_rowfilter_toast_ri_index on tab_rowfilter_toast (a, b)"
-);
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY USING INDEX tab_rowfilter_toast_ri_index"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_inherited (a int)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_child (b text) INHERITS (tab_rowfilter_inherited)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_viaroot_part (a int) PARTITION BY RANGE (a)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_viaroot_part_1 PARTITION OF tab_rowfilter_viaroot_part FOR VALUES FROM (1) TO (20)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_parent_sync (a int) PARTITION BY RANGE (a)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_child_sync PARTITION OF tab_rowfilter_parent_sync FOR VALUES FROM (1) TO (20)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_virtual (id int PRIMARY KEY, x int, y int GENERATED ALWAYS AS (x * 2) VIRTUAL)"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab_rowfilter_1 (a int primary key, b text);
+	ALTER TABLE tab_rowfilter_1 REPLICA IDENTITY FULL;
+	CREATE TABLE tab_rowfilter_2 (c int primary key);
+	CREATE TABLE tab_rowfilter_3 (a int primary key, b boolean);
+	CREATE TABLE tab_rowfilter_4 (c int primary key);
+	CREATE TABLE tab_rowfilter_partitioned (a int primary key, b integer) PARTITION BY RANGE(a);
+	CREATE TABLE tab_rowfilter_less_10k (LIKE tab_rowfilter_partitioned);
+	ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_less_10k FOR VALUES FROM (MINVALUE) TO (10000);
+	CREATE TABLE tab_rowfilter_greater_10k (LIKE tab_rowfilter_partitioned);
+	ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_greater_10k FOR VALUES FROM (10000) TO (MAXVALUE);
+	CREATE TABLE tab_rowfilter_partitioned_2 (a int primary key, b integer) PARTITION BY RANGE(a);
+	CREATE TABLE tab_rowfilter_partition (LIKE tab_rowfilter_partitioned_2);
+	ALTER TABLE tab_rowfilter_partitioned_2 ATTACH PARTITION tab_rowfilter_partition DEFAULT;
+	CREATE TABLE tab_rowfilter_toast (a text NOT NULL, b text NOT NULL);
+	ALTER TABLE tab_rowfilter_toast ALTER COLUMN a SET STORAGE EXTERNAL;
+	CREATE UNIQUE INDEX tab_rowfilter_toast_ri_index on tab_rowfilter_toast (a, b);
+	ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY USING INDEX tab_rowfilter_toast_ri_index;
+	CREATE TABLE tab_rowfilter_inherited (a int);
+	CREATE TABLE tab_rowfilter_child (b text) INHERITS (tab_rowfilter_inherited);
+	CREATE TABLE tab_rowfilter_viaroot_part (a int) PARTITION BY RANGE (a);
+	CREATE TABLE tab_rowfilter_viaroot_part_1 PARTITION OF tab_rowfilter_viaroot_part FOR VALUES FROM (1) TO (20);
+	CREATE TABLE tab_rowfilter_parent_sync (a int) PARTITION BY RANGE (a);
+	CREATE TABLE tab_rowfilter_child_sync PARTITION OF tab_rowfilter_parent_sync FOR VALUES FROM (1) TO (20);
+	CREATE TABLE tab_rowfilter_virtual (id int PRIMARY KEY, x int, y int GENERATED ALWAYS AS (x * 2) VIRTUAL);
+));
 
 # setup structure on subscriber
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_1 (a int primary key, b text)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_2 (c int primary key)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_3 (a int primary key, b boolean)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_4 (c int primary key)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_partitioned (a int primary key, b integer) PARTITION BY RANGE(a)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_less_10k (LIKE tab_rowfilter_partitioned)");
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_less_10k FOR VALUES FROM (MINVALUE) TO (10000)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_greater_10k (LIKE tab_rowfilter_partitioned)"
-);
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_greater_10k FOR VALUES FROM (10000) TO (MAXVALUE)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_partitioned_2 (a int primary key, b integer) PARTITION BY RANGE(a)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_partition (LIKE tab_rowfilter_partitioned_2)"
-);
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_partitioned_2 ATTACH PARTITION tab_rowfilter_partition DEFAULT"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_toast (a text NOT NULL, b text NOT NULL)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE UNIQUE INDEX tab_rowfilter_toast_ri_index on tab_rowfilter_toast (a, b)"
-);
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY USING INDEX tab_rowfilter_toast_ri_index"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_inherited (a int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_child (b text) INHERITS (tab_rowfilter_inherited)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_viaroot_part (a int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_viaroot_part_1 (a int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_parent_sync (a int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_child_sync (a int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_virtual (id int PRIMARY KEY, x int, y int GENERATED ALWAYS AS (x * 2) VIRTUAL)"
-);
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab_rowfilter_1 (a int primary key, b text);
+	CREATE TABLE tab_rowfilter_2 (c int primary key);
+	CREATE TABLE tab_rowfilter_3 (a int primary key, b boolean);
+	CREATE TABLE tab_rowfilter_4 (c int primary key);
+	CREATE TABLE tab_rowfilter_partitioned (a int primary key, b integer) PARTITION BY RANGE(a);
+	CREATE TABLE tab_rowfilter_less_10k (LIKE tab_rowfilter_partitioned);
+	ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_less_10k FOR VALUES FROM (MINVALUE) TO (10000);
+	CREATE TABLE tab_rowfilter_greater_10k (LIKE tab_rowfilter_partitioned);
+	ALTER TABLE tab_rowfilter_partitioned ATTACH PARTITION tab_rowfilter_greater_10k FOR VALUES FROM (10000) TO (MAXVALUE);
+	CREATE TABLE tab_rowfilter_partitioned_2 (a int primary key, b integer) PARTITION BY RANGE(a);
+	CREATE TABLE tab_rowfilter_partition (LIKE tab_rowfilter_partitioned_2);
+	ALTER TABLE tab_rowfilter_partitioned_2 ATTACH PARTITION tab_rowfilter_partition DEFAULT;
+	CREATE TABLE tab_rowfilter_toast (a text NOT NULL, b text NOT NULL);
+	CREATE UNIQUE INDEX tab_rowfilter_toast_ri_index on tab_rowfilter_toast (a, b);
+	ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY USING INDEX tab_rowfilter_toast_ri_index;
+	CREATE TABLE tab_rowfilter_inherited (a int);
+	CREATE TABLE tab_rowfilter_child (b text) INHERITS (tab_rowfilter_inherited);
+	CREATE TABLE tab_rowfilter_viaroot_part (a int);
+	CREATE TABLE tab_rowfilter_viaroot_part_1 (a int);
+	CREATE TABLE tab_rowfilter_parent_sync (a int);
+	CREATE TABLE tab_rowfilter_child_sync (a int);
+	CREATE TABLE tab_rowfilter_virtual (id int PRIMARY KEY, x int, y int GENERATED ALWAYS AS (x * 2) VIRTUAL);
+));
 
 # setup logical replication
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_1 FOR TABLE tab_rowfilter_1 WHERE (a > 1000 AND b <> 'filtered')"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE PUBLICATION tap_pub_1 FOR TABLE tab_rowfilter_1 WHERE (a > 1000 AND b <> 'filtered');
 
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_1 ADD TABLE tab_rowfilter_2 WHERE (c % 7 = 0)"
-);
+	ALTER PUBLICATION tap_pub_1 ADD TABLE tab_rowfilter_2 WHERE (c % 7 = 0);
 
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_1 SET TABLE tab_rowfilter_1 WHERE (a > 1000 AND b <> 'filtered'), tab_rowfilter_2 WHERE (c % 2 = 0), tab_rowfilter_3"
-);
+	ALTER PUBLICATION tap_pub_1 SET TABLE tab_rowfilter_1 WHERE (a > 1000 AND b <> 'filtered'), tab_rowfilter_2 WHERE (c % 2 = 0), tab_rowfilter_3;
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_2 FOR TABLE tab_rowfilter_2 WHERE (c % 3 = 0)"
-);
+	CREATE PUBLICATION tap_pub_2 FOR TABLE tab_rowfilter_2 WHERE (c % 3 = 0);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_3 FOR TABLE tab_rowfilter_partitioned");
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_3 ADD TABLE tab_rowfilter_less_10k WHERE (a < 6000)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_not_used FOR TABLE tab_rowfilter_1 WHERE (a < 0)"
-);
+	CREATE PUBLICATION tap_pub_3 FOR TABLE tab_rowfilter_partitioned;
+	ALTER PUBLICATION tap_pub_3 ADD TABLE tab_rowfilter_less_10k WHERE (a < 6000);
+	CREATE PUBLICATION tap_pub_not_used FOR TABLE tab_rowfilter_1 WHERE (a < 0);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_4a FOR TABLE tab_rowfilter_4 WHERE (c % 2 = 0)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_4b FOR TABLE tab_rowfilter_4");
+	CREATE PUBLICATION tap_pub_4a FOR TABLE tab_rowfilter_4 WHERE (c % 2 = 0);
+	CREATE PUBLICATION tap_pub_4b FOR TABLE tab_rowfilter_4;
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_5a FOR TABLE tab_rowfilter_partitioned_2");
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_5b FOR TABLE tab_rowfilter_partition WHERE (a > 10)"
-);
+	CREATE PUBLICATION tap_pub_5a FOR TABLE tab_rowfilter_partitioned_2;
+	CREATE PUBLICATION tap_pub_5b FOR TABLE tab_rowfilter_partition WHERE (a > 10);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_toast FOR TABLE tab_rowfilter_toast WHERE (a = repeat('1234567890', 200) AND b < '10')"
-);
+	CREATE PUBLICATION tap_pub_toast FOR TABLE tab_rowfilter_toast WHERE (a = repeat('1234567890', 200) AND b < '10');
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_inherits FOR TABLE tab_rowfilter_inherited WHERE (a > 15)"
-);
+	CREATE PUBLICATION tap_pub_inherits FOR TABLE tab_rowfilter_inherited WHERE (a > 15);
 
-# two publications, each publishing the partition through a different ancestor, with
-# different row filters
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_viaroot_1 FOR TABLE tab_rowfilter_viaroot_part WHERE (a > 15) WITH (publish_via_partition_root)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_viaroot_2 FOR TABLE tab_rowfilter_viaroot_part_1 WHERE (a < 15) WITH (publish_via_partition_root)"
-);
+	-- two publications, each publishing the partition through a different ancestor, with
+	-- different row filters
+	CREATE PUBLICATION tap_pub_viaroot_1 FOR TABLE tab_rowfilter_viaroot_part WHERE (a > 15) WITH (publish_via_partition_root);
+	CREATE PUBLICATION tap_pub_viaroot_2 FOR TABLE tab_rowfilter_viaroot_part_1 WHERE (a < 15) WITH (publish_via_partition_root);
 
-# two publications, one publishing through ancestor and another one directly
-# publishing the partition, with different row filters
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_parent_sync FOR TABLE tab_rowfilter_parent_sync WHERE (a > 15) WITH (publish_via_partition_root)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_child_sync FOR TABLE tab_rowfilter_child_sync WHERE (a < 15)"
-);
+	-- two publications, one publishing through ancestor and another one directly
+	-- publishing the partition, with different row filters
+	CREATE PUBLICATION tap_pub_parent_sync FOR TABLE tab_rowfilter_parent_sync WHERE (a > 15) WITH (publish_via_partition_root);
+	CREATE PUBLICATION tap_pub_child_sync FOR TABLE tab_rowfilter_child_sync WHERE (a < 15);
 
-# publication using virtual generated column in row filter expression
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_virtual FOR TABLE tab_rowfilter_virtual WHERE (y > 10)"
-);
+	-- publication using virtual generated column in row filter expression
+	CREATE PUBLICATION tap_pub_virtual FOR TABLE tab_rowfilter_virtual WHERE (y > 10);
+));
 
 #
 # The following INSERTs are executed before the CREATE SUBSCRIPTION, so these
 # SQL commands are for testing the initial data copy using logical replication.
 #
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (1, 'not replicated')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (1500, 'filtered')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (1980, 'not filtered')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) SELECT x, 'test ' || x FROM generate_series(990,1002) x"
-);
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_2 (c) SELECT generate_series(1, 20)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_3 (a, b) SELECT x, (x % 3 = 0) FROM generate_series(1, 10) x"
-);
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_4 (c) SELECT generate_series(1, 10)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (1, 'not replicated');
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (1500, 'filtered');
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (1980, 'not filtered');
+	INSERT INTO tab_rowfilter_1 (a, b) SELECT x, 'test ' || x FROM generate_series(990,1002) x;
+	INSERT INTO tab_rowfilter_2 (c) SELECT generate_series(1, 20);
+	INSERT INTO tab_rowfilter_3 (a, b) SELECT x, (x % 3 = 0) FROM generate_series(1, 10) x;
+	INSERT INTO tab_rowfilter_4 (c) SELECT generate_series(1, 10);
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_parent_sync(a) VALUES(14), (16)");
+	INSERT INTO tab_rowfilter_parent_sync(a) VALUES(14), (16);
 
-# insert data into partitioned table and directly on the partition
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_partitioned (a, b) VALUES(1, 100),(7000, 101),(15000, 102),(5500, 300)"
-);
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_less_10k (a, b) VALUES(2, 200),(6005, 201)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_greater_10k (a, b) VALUES(16000, 103)");
+	-- insert data into partitioned table and directly on the partition
+	INSERT INTO tab_rowfilter_partitioned (a, b) VALUES(1, 100),(7000, 101),(15000, 102),(5500, 300);
+	INSERT INTO tab_rowfilter_less_10k (a, b) VALUES(2, 200),(6005, 201);
+	INSERT INTO tab_rowfilter_greater_10k (a, b) VALUES(16000, 103);
 
-# insert data into partitioned table.
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_partitioned_2 (a, b) VALUES(1, 1),(20, 20)");
+	-- insert data into partitioned table.
+	INSERT INTO tab_rowfilter_partitioned_2 (a, b) VALUES(1, 1),(20, 20);
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_toast(a, b) VALUES(repeat('1234567890', 200), '1234567890')"
-);
+	INSERT INTO tab_rowfilter_toast(a, b) VALUES(repeat('1234567890', 200), '1234567890');
 
-# insert data into parent and child table.
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_inherited(a) VALUES(10),(20)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_child(a, b) VALUES(0,'0'),(30,'30'),(40,'40')"
-);
+	-- insert data into parent and child table.
+	INSERT INTO tab_rowfilter_inherited(a) VALUES(10),(20);
+	INSERT INTO tab_rowfilter_child(a, b) VALUES(0,'0'),(30,'30'),(40,'40');
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_virtual (id, x) VALUES (1, 2), (2, 4), (3, 6)"
-);
+	INSERT INTO tab_rowfilter_virtual (id, x) VALUES (1, 2), (2, 4), (3, 6);
+));
 
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_1, tap_pub_2, tap_pub_3, tap_pub_4a, tap_pub_4b, tap_pub_5a, tap_pub_5b, tap_pub_toast, tap_pub_inherits, tap_pub_viaroot_2, tap_pub_viaroot_1, tap_pub_parent_sync, tap_pub_child_sync, tap_pub_virtual"
@@ -579,36 +466,24 @@ is($result, qq(3|6),
 # commands are for testing normal logical replication behavior.
 #
 # test row filter (INSERT, UPDATE, DELETE)
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (800, 'test 800')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (1600, 'test 1600')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (1601, 'test 1601')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (1602, 'filtered')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_1 (a, b) VALUES (1700, 'test 1700')");
-$node_publisher->safe_psql('postgres',
-	"UPDATE tab_rowfilter_1 SET b = NULL WHERE a = 1600");
-$node_publisher->safe_psql('postgres',
-	"UPDATE tab_rowfilter_1 SET b = 'test 1601 updated' WHERE a = 1601");
-$node_publisher->safe_psql('postgres',
-	"UPDATE tab_rowfilter_1 SET b = 'test 1602 updated' WHERE a = 1602");
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM tab_rowfilter_1 WHERE a = 1700");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_2 (c) VALUES (21), (22), (23), (24), (25)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_4 (c) VALUES (0), (11), (12)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_inherited (a) VALUES (14), (16)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_child (a, b) VALUES (13, '13'), (17, '17')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_viaroot_part (a) VALUES (14), (15), (16)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rowfilter_virtual (id, x) VALUES (4, 3), (5, 7)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (800, 'test 800');
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (1600, 'test 1600');
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (1601, 'test 1601');
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (1602, 'filtered');
+	INSERT INTO tab_rowfilter_1 (a, b) VALUES (1700, 'test 1700');
+	UPDATE tab_rowfilter_1 SET b = NULL WHERE a = 1600;
+	UPDATE tab_rowfilter_1 SET b = 'test 1601 updated' WHERE a = 1601;
+	UPDATE tab_rowfilter_1 SET b = 'test 1602 updated' WHERE a = 1602;
+	DELETE FROM tab_rowfilter_1 WHERE a = 1700;
+	INSERT INTO tab_rowfilter_2 (c) VALUES (21), (22), (23), (24), (25);
+	INSERT INTO tab_rowfilter_4 (c) VALUES (0), (11), (12);
+	INSERT INTO tab_rowfilter_inherited (a) VALUES (14), (16);
+	INSERT INTO tab_rowfilter_child (a, b) VALUES (13, '13'), (17, '17');
+	INSERT INTO tab_rowfilter_viaroot_part (a) VALUES (14), (15), (16);
+	INSERT INTO tab_rowfilter_virtual (id, x) VALUES (4, 3), (5, 7);
+));
 
 $node_publisher->wait_for_catchup($appname);
 
