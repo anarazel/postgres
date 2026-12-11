@@ -68,11 +68,15 @@ $node_publisher->wait_for_catchup('sub1');
 pass('index predicates do not cause crash');
 
 # We'll re-use these nodes below, so drop their replication state.
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
+# Drop the tables too.
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION sub1;
+	DROP TABLE tab1;
+));
 $node_publisher->safe_psql(
 	'postgres', qq(
 	DROP PUBLICATION pub1;
-	-- Drop the tables too.
 	DROP TABLE tab1;
 ));
 
@@ -169,18 +173,17 @@ is($node_twoways->safe_psql('d2', "SELECT count(f) FROM t2"),
 	$rows * 2, "2x$rows rows in t2");
 
 # Verify table data is synced with cascaded replication setup. This is mainly
-# to test whether the data written by tablesync worker gets replicated.
-my $node_pub = PostgreSQL::Test::Cluster->new('testpublisher1');
-$node_pub->init(allows_streaming => 'logical');
-$node_pub->start;
+# to test whether the data written by tablesync worker gets replicated.  Reuse
+# the nodes from above; the two publishing ones have wal_level = logical.
+my $node_pub = $node_publisher;
+my $node_pub_sub = $node_twoways;
+my $node_sub = $node_subscriber;
 
-my $node_pub_sub = PostgreSQL::Test::Cluster->new('testpublisher_subscriber');
-$node_pub_sub->init(allows_streaming => 'logical');
-$node_pub_sub->start;
+$node_publisher->rotate_logfile();
+$node_publisher->start();
 
-my $node_sub = PostgreSQL::Test::Cluster->new('testsubscriber1');
-$node_sub->init;
-$node_sub->start;
+$node_subscriber->rotate_logfile();
+$node_subscriber->start();
 
 # Create the tables in all nodes.
 $node_pub->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
@@ -233,9 +236,7 @@ $node_pub->safe_psql('postgres', "DROP TABLE tab1");
 $node_pub_sub->safe_psql('postgres', "DROP TABLE tab1");
 $node_sub->safe_psql('postgres', "DROP TABLE tab1");
 
-$node_pub->stop('fast');
-$node_pub_sub->stop('fast');
-$node_sub->stop('fast');
+$node_twoways->stop('fast');
 
 # https://postgr.es/m/OS0PR01MB61133CA11630DAE45BC6AD95FB939%40OS0PR01MB6113.jpnprd01.prod.outlook.com
 
@@ -243,12 +244,6 @@ $node_sub->stop('fast');
 # target table's relcache was not being invalidated. This leads to skipping
 # UPDATE/DELETE operations during apply on the subscriber side as the columns
 # required to search corresponding rows won't get logged.
-
-$node_publisher->rotate_logfile();
-$node_publisher->start();
-
-$node_subscriber->rotate_logfile();
-$node_subscriber->start();
 
 $node_publisher->safe_psql(
 	'postgres', qq(
