@@ -22,11 +22,16 @@ my $node_subscriber2 = PostgreSQL::Test::Cluster->new('subscriber2');
 $node_subscriber2->init;
 $node_subscriber2->start;
 
+# Run the statements and the waits for catchup in one session per node.
+my $pub_session = $node_publisher->background_psql('postgres');
+my $sub1_session = $node_subscriber1->background_psql('postgres');
+my $sub2_session = $node_subscriber2->background_psql('postgres');
+
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 
 # publisher
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE PUBLICATION pub1;
 	CREATE PUBLICATION pub_all FOR ALL TABLES;
 	CREATE TABLE tab1 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
@@ -42,8 +47,8 @@ $node_publisher->safe_psql(
 # This is partitioned differently from the publisher.  tab1_2 is
 # subpartitioned.  This tests the tuple routing code on the
 # subscriber.
-$node_subscriber1->safe_psql(
-	'postgres', qq(
+$sub1_session->query(
+	qq(
 	CREATE TABLE tab1 (c text, a int PRIMARY KEY, b text) PARTITION BY LIST (a);
 	-- make a BRIN index to test aminsertcleanup logic in subscriber
 	CREATE INDEX tab1_c_brin_idx ON tab1 USING brin (c);
@@ -61,8 +66,8 @@ $node_subscriber1->safe_psql(
 # correctly.  This uses a table that records details of all trigger
 # activities.  Triggers are marked as enabled for a subset of the
 # partition tree.
-$node_subscriber1->safe_psql(
-	'postgres', qq{
+$sub1_session->query(
+	qq{
 CREATE TABLE sub1_trigger_activity (tgtab text, tgop text,
   tgwhen text, tglevel text, olda int, newa int);
 CREATE FUNCTION sub1_trigger_activity_func() RETURNS TRIGGER AS \$\$
@@ -95,8 +100,8 @@ ALTER TABLE ONLY tab1_2_2 ENABLE REPLICA TRIGGER sub1_tab1_2_2_log_op_trigger;
 #
 # This does not use partitioning.  The tables match the leaf tables on
 # the publisher.
-$node_subscriber2->safe_psql(
-	'postgres', qq(
+$sub2_session->query(
+	qq(
 	CREATE TABLE tab1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1', b text);
 	CREATE TABLE tab1_1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1_1', b text);
 	CREATE TABLE tab1_2 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1_2', b text);
@@ -106,8 +111,8 @@ $node_subscriber2->safe_psql(
 
 # Add set of AFTER replica triggers for testing that they are fired
 # correctly, using the same method as the first subscriber.
-$node_subscriber2->safe_psql(
-	'postgres', qq{
+$sub2_session->query(
+	qq{
 CREATE TABLE sub2_trigger_activity (tgtab text,
   tgop text, tgwhen text, tglevel text, olda int, newa int);
 CREATE FUNCTION sub2_trigger_activity_func() RETURNS TRIGGER AS \$\$
@@ -133,85 +138,88 @@ ALTER TABLE ONLY tab1_2 ENABLE REPLICA TRIGGER sub2_tab1_2_log_op_trigger;
 });
 
 # Wait for initial sync of all subscriptions
-$node_subscriber1->wait_for_subscription_sync;
-$node_subscriber2->wait_for_subscription_sync;
+$node_subscriber1->wait_for_subscription_sync(undef, undef, undef,
+	session => $sub1_session);
+$node_subscriber2->wait_for_subscription_sync(undef, undef, undef,
+	session => $sub2_session);
 
 # Tests for replication using leaf partition identity and schema
 
 # insert
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1 VALUES (1)");
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1_1 (a) VALUES (3)");
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1_2 VALUES (5)");
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1 VALUES (0)");
+$pub_session->query(
+	qq(
+	INSERT INTO tab1 VALUES (1);
+	INSERT INTO tab1_1 (a) VALUES (3);
+	INSERT INTO tab1_2 VALUES (5);
+	INSERT INTO tab1 VALUES (0);
+));
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-my $result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab1 ORDER BY 1, 2");
+my $result = $sub1_session->query("SELECT c, a FROM tab1 ORDER BY 1, 2");
 is( $result, qq(sub1_tab1|0
 sub1_tab1|1
 sub1_tab1|3
 sub1_tab1|5), 'inserts into tab1 and its partitions replicated');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT a FROM tab1_2_1 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab1_2_1 ORDER BY 1");
 is($result, qq(5), 'inserts into tab1_2 replicated into tab1_2_1 correctly');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT a FROM tab1_2_2 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab1_2_2 ORDER BY 1");
 is($result, qq(), 'inserts into tab1_2 replicated into tab1_2_2 correctly');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_1 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1_1 ORDER BY 1, 2");
 is( $result, qq(sub2_tab1_1|1
 sub2_tab1_1|3), 'inserts into tab1_1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_2 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1_2 ORDER BY 1, 2");
 is($result, qq(sub2_tab1_2|5), 'inserts into tab1_2 replicated');
 
 # The AFTER trigger of tab1_2 should have recorded one INSERT.
-$result = $node_subscriber2->safe_psql('postgres',
+$result = $sub2_session->query(
 	"SELECT * FROM sub2_trigger_activity ORDER BY tgtab, tgop, tgwhen, olda, newa;"
 );
 is( $result,
 	qq(tab1_2|INSERT|AFTER|ROW||5),
 	'check replica insert after trigger applied on subscriber');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_def ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1_def ORDER BY 1, 2");
 is($result, qq(sub2_tab1_def|0), 'inserts into tab1_def replicated');
 
 # update (replicated as update)
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 2 WHERE a = 1");
-# All of the following cause an update to be applied to a partitioned
-# table on subscriber1: tab1_2 is leaf partition on publisher, whereas
-# it's sub-partitioned on subscriber1.
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 6 WHERE a = 5");
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 4 WHERE a = 6");
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 6 WHERE a = 4");
+$pub_session->query(
+	qq(
+	UPDATE tab1 SET a = 2 WHERE a = 1;
+	-- All of the following cause an update to be applied to a partitioned
+	-- table on subscriber1: tab1_2 is leaf partition on publisher, whereas
+	-- it's sub-partitioned on subscriber1.
+	UPDATE tab1 SET a = 6 WHERE a = 5;
+	UPDATE tab1 SET a = 4 WHERE a = 6;
+	UPDATE tab1 SET a = 6 WHERE a = 4;
+));
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab1 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab1 ORDER BY 1, 2");
 is( $result, qq(sub1_tab1|0
 sub1_tab1|2
 sub1_tab1|3
 sub1_tab1|6), 'update of tab1_1, tab1_2 replicated');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT a FROM tab1_2_1 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab1_2_1 ORDER BY 1");
 is($result, qq(), 'updates of tab1_2 replicated into tab1_2_1 correctly');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT a FROM tab1_2_2 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab1_2_2 ORDER BY 1");
 is($result, qq(6), 'updates of tab1_2 replicated into tab1_2_2 correctly');
 
 # The AFTER trigger should have recorded the UPDATEs of tab1_2_2.
-$result = $node_subscriber1->safe_psql('postgres',
+$result = $sub1_session->query(
 	"SELECT * FROM sub1_trigger_activity ORDER BY tgtab, tgop, tgwhen, olda, newa;"
 );
 is( $result, qq(tab1_2_2|INSERT|AFTER|ROW||6
@@ -219,17 +227,15 @@ tab1_2_2|UPDATE|AFTER|ROW|4|6
 tab1_2_2|UPDATE|AFTER|ROW|6|4),
 	'check replica update after trigger applied on subscriber');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_1 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1_1 ORDER BY 1, 2");
 is( $result, qq(sub2_tab1_1|2
 sub2_tab1_1|3), 'update of tab1_1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_2 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1_2 ORDER BY 1, 2");
 is($result, qq(sub2_tab1_2|6), 'tab1_2 updated');
 
 # The AFTER trigger should have recorded the updates of tab1_2.
-$result = $node_subscriber2->safe_psql('postgres',
+$result = $sub2_session->query(
 	"SELECT * FROM sub2_trigger_activity ORDER BY tgtab, tgop, tgwhen, olda, newa;"
 );
 is( $result, qq(tab1_2|INSERT|AFTER|ROW||5
@@ -238,110 +244,118 @@ tab1_2|UPDATE|AFTER|ROW|5|6
 tab1_2|UPDATE|AFTER|ROW|6|4),
 	'check replica update after trigger applied on subscriber');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_def ORDER BY 1");
+$result = $sub2_session->query("SELECT c, a FROM tab1_def ORDER BY 1");
 is($result, qq(sub2_tab1_def|0), 'tab1_def unchanged');
 
 # update (replicated as delete+insert)
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 1 WHERE a = 0");
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 4 WHERE a = 1");
+$pub_session->query(
+	qq(
+	UPDATE tab1 SET a = 1 WHERE a = 0;
+	UPDATE tab1 SET a = 4 WHERE a = 1;
+));
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab1 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab1 ORDER BY 1, 2");
 is( $result, qq(sub1_tab1|2
 sub1_tab1|3
 sub1_tab1|4
 sub1_tab1|6),
 	'update of tab1 (delete from tab1_def + insert into tab1_1) replicated');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT a FROM tab1_2_2 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab1_2_2 ORDER BY 1");
 is( $result, qq(4
 6), 'updates of tab1 (delete + insert) replicated into tab1_2_2 correctly');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_1 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1_1 ORDER BY 1, 2");
 is( $result, qq(sub2_tab1_1|2
 sub2_tab1_1|3), 'tab1_1 unchanged');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1_2 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1_2 ORDER BY 1, 2");
 is( $result, qq(sub2_tab1_2|4
 sub2_tab1_2|6), 'insert into tab1_2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT a FROM tab1_def ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab1_def ORDER BY 1");
 is($result, qq(), 'delete from tab1_def replicated');
 
 # delete
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM tab1 WHERE a IN (2, 3, 5)");
-$node_publisher->safe_psql('postgres', "DELETE FROM tab1_2");
+$pub_session->query(
+	qq(
+	DELETE FROM tab1 WHERE a IN (2, 3, 5);
+	DELETE FROM tab1_2;
+));
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab1");
+$result = $sub1_session->query("SELECT a FROM tab1");
 is($result, qq(), 'delete from tab1_1, tab1_2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1_1");
+$result = $sub2_session->query("SELECT a FROM tab1_1");
 is($result, qq(), 'delete from tab1_1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1_2");
+$result = $sub2_session->query("SELECT a FROM tab1_2");
 is($result, qq(), 'delete from tab1_2 replicated');
 
 # truncate
-$node_subscriber1->safe_psql('postgres',
-	"INSERT INTO tab1 (a) VALUES (1), (2), (5)");
-$node_subscriber2->safe_psql('postgres', "INSERT INTO tab1_2 (a) VALUES (2)");
-$node_publisher->safe_psql('postgres', "TRUNCATE tab1_2");
+$sub1_session->query("INSERT INTO tab1 (a) VALUES (1), (2), (5)");
+$sub2_session->query("INSERT INTO tab1_2 (a) VALUES (2)");
+$pub_session->query("TRUNCATE tab1_2");
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result =
-  $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab1 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab1 ORDER BY 1");
 is( $result, qq(1
 2), 'truncate of tab1_2 replicated');
 
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1_2 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab1_2 ORDER BY 1");
 is($result, qq(), 'truncate of tab1_2 replicated');
 
-$node_publisher->safe_psql('postgres', "TRUNCATE tab1");
+$pub_session->query("TRUNCATE tab1");
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result =
-  $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab1 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab1 ORDER BY 1");
 is($result, qq(), 'truncate of tab1_1 replicated');
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab1 ORDER BY 1");
 is($result, qq(), 'truncate of tab1 replicated');
 
-$node_publisher->safe_psql('postgres',
+$pub_session->query(
 	"INSERT INTO tab1 VALUES (1, 'foo'), (4, 'bar'), (10, 'baz')");
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$node_subscriber1->safe_psql('postgres', "DELETE FROM tab1");
+$sub1_session->query("DELETE FROM tab1");
 
 # Note that the current location of the log file is not grabbed immediately
 # after reloading the configuration, but after sending one SQL command to
 # the node so as we are sure that the reloading has taken effect.
 my $log_location = -s $node_subscriber1->logfile;
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE tab1 SET b = 'quux' WHERE a = 4");
-$node_publisher->safe_psql('postgres', "DELETE FROM tab1");
+$pub_session->query(
+	qq(
+	UPDATE tab1 SET b = 'quux' WHERE a = 4;
+	DELETE FROM tab1;
+));
 
-$node_publisher->wait_for_catchup('sub1');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
 my $logfile = slurp_file($node_subscriber1->logfile(), $log_location);
 like(
@@ -364,8 +378,8 @@ like(
 # Tests for replication using root table identity and schema
 
 # publisher
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	DROP PUBLICATION pub1;
 	CREATE TABLE tab2 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
 	CREATE TABLE tab2_1 (b text, a int NOT NULL);
@@ -394,8 +408,8 @@ $node_publisher->safe_psql(
 ));
 
 # subscriber 1
-$node_subscriber1->safe_psql(
-	'postgres', qq(
+$sub1_session->query(
+	qq(
 	DROP SUBSCRIPTION sub1;
 	CREATE TABLE tab2 (a int PRIMARY KEY, c text DEFAULT 'sub1_tab2', b text) PARTITION BY RANGE (a);
 	CREATE TABLE tab2_1 (c text DEFAULT 'sub1_tab2', b text, a int NOT NULL);
@@ -405,8 +419,8 @@ $node_subscriber1->safe_psql(
 ));
 
 # subscriber 2
-$node_subscriber2->safe_psql(
-	'postgres', qq(
+$sub2_session->query(
+	qq(
 	DROP TABLE tab1;
 	CREATE TABLE tab1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1', b text) PARTITION BY HASH (a);
 	-- Note: tab1's partitions are named tab1_1 and tab1_2 on the publisher.
@@ -429,65 +443,63 @@ $node_subscriber2->safe_psql(
 ));
 
 # Wait for initial sync of all subscriptions
-$node_subscriber1->wait_for_subscription_sync;
-$node_subscriber2->wait_for_subscription_sync;
+$node_subscriber1->wait_for_subscription_sync(undef, undef, undef,
+	session => $sub1_session);
+$node_subscriber2->wait_for_subscription_sync(undef, undef, undef,
+	session => $sub2_session);
 
 # check that data is synced correctly
-$result = $node_subscriber1->safe_psql('postgres', "SELECT c, a FROM tab2");
+$result = $sub1_session->query("SELECT c, a FROM tab2");
 is($result, qq(sub1_tab2|1), 'initial data synced for pub_viaroot');
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab4 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab4 ORDER BY 1");
 is($result, qq(-1), 'initial data synced for pub_lower_level and pub_all');
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab4_1 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab4_1 ORDER BY 1");
 is($result, qq(), 'initial data synced for pub_lower_level and pub_all');
 
 # insert
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1 VALUES (1), (0)");
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1_1 (a) VALUES (3)");
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1_2 VALUES (5)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab2 VALUES (0), (3), (5)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab3 VALUES (1), (0), (3), (5)");
+$pub_session->query(
+	qq(
+	INSERT INTO tab1 VALUES (1), (0);
+	INSERT INTO tab1_1 (a) VALUES (3);
+	INSERT INTO tab1_2 VALUES (5);
+	INSERT INTO tab2 VALUES (0), (3), (5);
+	INSERT INTO tab3 VALUES (1), (0), (3), (5);
 
-# Insert a row into the leaf partition, should be replicated through the
-# partition root (thanks to the FOR ALL TABLES partition).
-$node_publisher->safe_psql('postgres', "INSERT INTO tab4 VALUES (0)");
+	-- Insert a row into the leaf partition, should be replicated through the
+	-- partition root (thanks to the FOR ALL TABLES partition).
+	INSERT INTO tab4 VALUES (0);
+));
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab2 ORDER BY 1, 2");
 is( $result, qq(sub1_tab2|0
 sub1_tab2|1
 sub1_tab2|3
 sub1_tab2|5), 'inserts into tab2 replicated');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab3_1 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab3_1 ORDER BY 1, 2");
 is( $result, qq(sub1_tab3_1|0
 sub1_tab3_1|1
 sub1_tab3_1|3
 sub1_tab3_1|5), 'inserts into tab3_1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1 ORDER BY 1, 2");
 is( $result, qq(sub2_tab1|0
 sub2_tab1|1
 sub2_tab1|3
 sub2_tab1|5), 'inserts into tab1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab2 ORDER BY 1, 2");
 is( $result, qq(sub2_tab2|0
 sub2_tab2|1
 sub2_tab2|3
 sub2_tab2|5), 'inserts into tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab3 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab3 ORDER BY 1, 2");
 is( $result, qq(sub2_tab3|0
 sub2_tab3|1
 sub2_tab3|3
@@ -495,239 +507,247 @@ sub2_tab3|5), 'inserts into tab3 replicated');
 
 # tab4 change should be replicated through the root partition, which
 # maps to the tab4 relation on subscriber.
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab4 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab4 ORDER BY 1");
 is( $result, qq(-1
 0), 'inserts into tab4 replicated');
 
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab4_1 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab4_1 ORDER BY 1");
 is($result, qq(), 'inserts into tab4_1 replicated');
 
 
 # now switch the order of publications in the list, try again, the result
 # should be the same (no dependence on order of publications)
-$node_subscriber2->safe_psql('postgres',
+$sub2_session->query(
 	"ALTER SUBSCRIPTION sub2 SET PUBLICATION pub_all, pub_lower_level");
 
 # make sure the subscription on the second subscriber is synced, before
 # continuing
-$node_subscriber2->wait_for_subscription_sync;
+$node_subscriber2->wait_for_subscription_sync(undef, undef, undef,
+	session => $sub2_session);
 
 # Insert a change into the leaf partition, should be replicated through
 # the partition root (thanks to the FOR ALL TABLES partition).
-$node_publisher->safe_psql('postgres', "INSERT INTO tab4 VALUES (1)");
+$pub_session->query("INSERT INTO tab4 VALUES (1)");
 
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
 # tab4 change should be replicated through the root partition, which
 # maps to the tab4 relation on subscriber.
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab4 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab4 ORDER BY 1");
 is( $result, qq(-1
 0
 1), 'inserts into tab4 replicated');
 
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab4_1 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab4_1 ORDER BY 1");
 is($result, qq(), 'inserts into tab4_1 replicated');
 
 
 # update (replicated as update)
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 6 WHERE a = 5");
-$node_publisher->safe_psql('postgres', "UPDATE tab2 SET a = 6 WHERE a = 5");
-$node_publisher->safe_psql('postgres', "UPDATE tab3 SET a = 6 WHERE a = 5");
+$pub_session->query(
+	qq(
+	UPDATE tab1 SET a = 6 WHERE a = 5;
+	UPDATE tab2 SET a = 6 WHERE a = 5;
+	UPDATE tab3 SET a = 6 WHERE a = 5;
+));
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab2 ORDER BY 1, 2");
 is( $result, qq(sub1_tab2|0
 sub1_tab2|1
 sub1_tab2|3
 sub1_tab2|6), 'update of tab2 replicated');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab3_1 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab3_1 ORDER BY 1, 2");
 is( $result, qq(sub1_tab3_1|0
 sub1_tab3_1|1
 sub1_tab3_1|3
 sub1_tab3_1|6), 'update of tab3_1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1 ORDER BY 1, 2");
 is( $result, qq(sub2_tab1|0
 sub2_tab1|1
 sub2_tab1|3
 sub2_tab1|6), 'inserts into tab1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab2 ORDER BY 1, 2");
 is( $result, qq(sub2_tab2|0
 sub2_tab2|1
 sub2_tab2|3
 sub2_tab2|6), 'inserts into tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab3 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab3 ORDER BY 1, 2");
 is( $result, qq(sub2_tab3|0
 sub2_tab3|1
 sub2_tab3|3
 sub2_tab3|6), 'inserts into tab3 replicated');
 
 # update (replicated as delete+insert)
-$node_publisher->safe_psql('postgres', "UPDATE tab1 SET a = 2 WHERE a = 6");
-$node_publisher->safe_psql('postgres', "UPDATE tab2 SET a = 2 WHERE a = 6");
-$node_publisher->safe_psql('postgres', "UPDATE tab3 SET a = 2 WHERE a = 6");
+$pub_session->query(
+	qq(
+	UPDATE tab1 SET a = 2 WHERE a = 6;
+	UPDATE tab2 SET a = 2 WHERE a = 6;
+	UPDATE tab3 SET a = 2 WHERE a = 6;
+));
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab2 ORDER BY 1, 2");
 is( $result, qq(sub1_tab2|0
 sub1_tab2|1
 sub1_tab2|2
 sub1_tab2|3), 'update of tab2 replicated');
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a FROM tab3_1 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a FROM tab3_1 ORDER BY 1, 2");
 is( $result, qq(sub1_tab3_1|0
 sub1_tab3_1|1
 sub1_tab3_1|2
 sub1_tab3_1|3), 'update of tab3_1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab1 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab1 ORDER BY 1, 2");
 is( $result, qq(sub2_tab1|0
 sub2_tab1|1
 sub2_tab1|2
 sub2_tab1|3), 'update of tab1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab2 ORDER BY 1, 2");
 is( $result, qq(sub2_tab2|0
 sub2_tab2|1
 sub2_tab2|2
 sub2_tab2|3), 'update of tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a FROM tab3 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a FROM tab3 ORDER BY 1, 2");
 is( $result, qq(sub2_tab3|0
 sub2_tab3|1
 sub2_tab3|2
 sub2_tab3|3), 'update of tab3 replicated');
 
 # delete
-$node_publisher->safe_psql('postgres', "DELETE FROM tab1");
-$node_publisher->safe_psql('postgres', "DELETE FROM tab2");
-$node_publisher->safe_psql('postgres', "DELETE FROM tab3");
+$pub_session->query(
+	qq(
+	DELETE FROM tab1;
+	DELETE FROM tab2;
+	DELETE FROM tab3;
+));
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab2");
+$result = $sub1_session->query("SELECT a FROM tab2");
 is($result, qq(), 'delete tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1");
+$result = $sub2_session->query("SELECT a FROM tab1");
 is($result, qq(), 'delete from tab1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab2");
+$result = $sub2_session->query("SELECT a FROM tab2");
 is($result, qq(), 'delete from tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab3");
+$result = $sub2_session->query("SELECT a FROM tab3");
 is($result, qq(), 'delete from tab3 replicated');
 
 # truncate
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab1 VALUES (1), (2), (5)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab2 VALUES (1), (2), (5)");
-# these will NOT be replicated
-$node_publisher->safe_psql('postgres', "TRUNCATE tab1_2, tab2_1, tab3_1");
+$pub_session->query(
+	qq(
+	INSERT INTO tab1 VALUES (1), (2), (5);
+	INSERT INTO tab2 VALUES (1), (2), (5);
+	-- these will NOT be replicated
+	TRUNCATE tab1_2, tab2_1, tab3_1;
+));
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result =
-  $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab2 ORDER BY 1");
+$result = $sub1_session->query("SELECT a FROM tab2 ORDER BY 1");
 is( $result, qq(1
 2
 5), 'truncate of tab2_1 NOT replicated');
 
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab1 ORDER BY 1");
 is( $result, qq(1
 2
 5), 'truncate of tab1_2 NOT replicated');
 
-$result =
-  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab2 ORDER BY 1");
+$result = $sub2_session->query("SELECT a FROM tab2 ORDER BY 1");
 is( $result, qq(1
 2
 5), 'truncate of tab2_1 NOT replicated');
 
-$node_publisher->safe_psql('postgres', "TRUNCATE tab1, tab2, tab3");
+$pub_session->query("TRUNCATE tab1, tab2, tab3");
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab2");
+$result = $sub1_session->query("SELECT a FROM tab2");
 is($result, qq(), 'truncate of tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1");
+$result = $sub2_session->query("SELECT a FROM tab1");
 is($result, qq(), 'truncate of tab1 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab2");
+$result = $sub2_session->query("SELECT a FROM tab2");
 is($result, qq(), 'truncate of tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab3");
+$result = $sub2_session->query("SELECT a FROM tab3");
 is($result, qq(), 'truncate of tab3 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab3_1");
+$result = $sub2_session->query("SELECT a FROM tab3_1");
 is($result, qq(), 'truncate of tab3_1 replicated');
 
 # check that the map to convert tuples from leaf partition to the root
 # table is correctly rebuilt when a new column is added
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab2 DROP b, ADD COLUMN c text DEFAULT 'pub_tab2', ADD b text"
-);
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab2 (a, b) VALUES (1, 'xxx'), (3, 'yyy'), (5, 'zzz')");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab2 (a, b, c) VALUES (6, 'aaa', 'xxx_c')");
+$pub_session->query(
+	qq(
+	ALTER TABLE tab2 DROP b, ADD COLUMN c text DEFAULT 'pub_tab2', ADD b text;
+	INSERT INTO tab2 (a, b) VALUES (1, 'xxx'), (3, 'yyy'), (5, 'zzz');
+	INSERT INTO tab2 (a, b, c) VALUES (6, 'aaa', 'xxx_c');
+));
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber1->safe_psql('postgres',
-	"SELECT c, a, b FROM tab2 ORDER BY 1, 2");
+$result = $sub1_session->query("SELECT c, a, b FROM tab2 ORDER BY 1, 2");
 is( $result, qq(pub_tab2|1|xxx
 pub_tab2|3|yyy
 pub_tab2|5|zzz
 xxx_c|6|aaa), 'inserts into tab2 replicated');
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT c, a, b FROM tab2 ORDER BY 1, 2");
+$result = $sub2_session->query("SELECT c, a, b FROM tab2 ORDER BY 1, 2");
 is( $result, qq(pub_tab2|1|xxx
 pub_tab2|3|yyy
 pub_tab2|5|zzz
 xxx_c|6|aaa), 'inserts into tab2 replicated');
 
-$node_subscriber1->safe_psql('postgres', "DELETE FROM tab2");
+$sub1_session->query("DELETE FROM tab2");
 
 # Note that the current location of the log file is not grabbed immediately
 # after reloading the configuration, but after sending one SQL command to
 # the node so as we are sure that the reloading has taken effect.
 $log_location = -s $node_subscriber1->logfile;
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE tab2 SET b = 'quux' WHERE a = 5");
-$node_publisher->safe_psql('postgres', "DELETE FROM tab2 WHERE a = 1");
+$pub_session->query(
+	qq(
+	UPDATE tab2 SET b = 'quux' WHERE a = 5;
+	DELETE FROM tab2 WHERE a = 1;
+));
 
-$node_publisher->wait_for_catchup('sub_viaroot');
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
 $logfile = slurp_file($node_subscriber1->logfile(), $log_location);
 like(
@@ -743,14 +763,15 @@ like(
 # to update a row that was previously modified by a different origin.
 $node_subscriber1->append_conf('postgresql.conf',
 	'track_commit_timestamp = on');
+$sub1_session->quit;
 $node_subscriber1->restart;
+$sub1_session = $node_subscriber1->background_psql('postgres');
 
-$node_subscriber1->safe_psql('postgres',
-	"INSERT INTO tab2 VALUES (3, 'yyy')");
-$node_publisher->safe_psql('postgres',
-	"UPDATE tab2 SET b = 'quux' WHERE a = 3");
+$sub1_session->query("INSERT INTO tab2 VALUES (3, 'yyy')");
+$pub_session->query("UPDATE tab2 SET b = 'quux' WHERE a = 3");
 
-$node_publisher->wait_for_catchup('sub_viaroot');
+$node_publisher->wait_for_catchup('sub_viaroot', undef, undef,
+	session => $pub_session);
 
 $logfile = slurp_file($node_subscriber1->logfile(), $log_location);
 like(
@@ -761,87 +782,97 @@ like(
 # The remaining tests no longer test conflict detection.
 $node_subscriber1->append_conf('postgresql.conf',
 	'track_commit_timestamp = off');
+$sub1_session->quit;
 $node_subscriber1->restart;
+$sub1_session = $node_subscriber1->background_psql('postgres');
 
 # Test that replication continues to work correctly after altering the
 # partition of a partitioned target table.
 
-$node_publisher->safe_psql(
-	'postgres', q{
+$pub_session->query(
+	q{
 	CREATE TABLE tab5 (a int NOT NULL, b int);
 	CREATE UNIQUE INDEX tab5_a_idx ON tab5 (a);
 	ALTER TABLE tab5 REPLICA IDENTITY USING INDEX tab5_a_idx;});
 
-$node_subscriber2->safe_psql(
-	'postgres', q{
+$sub2_session->query(
+	qq(
 	CREATE TABLE tab5 (a int NOT NULL, b int, c int) PARTITION BY LIST (a);
 	CREATE TABLE tab5_1 PARTITION OF tab5 DEFAULT;
 	CREATE UNIQUE INDEX tab5_a_idx ON tab5 (a);
 	ALTER TABLE tab5 REPLICA IDENTITY USING INDEX tab5_a_idx;
-	ALTER TABLE tab5_1 REPLICA IDENTITY USING INDEX tab5_1_a_idx;});
+	ALTER TABLE tab5_1 REPLICA IDENTITY USING INDEX tab5_1_a_idx;
 
-$node_subscriber2->safe_psql('postgres',
-	"ALTER SUBSCRIPTION sub2 REFRESH PUBLICATION");
+	ALTER SUBSCRIPTION sub2 REFRESH PUBLICATION;
+));
 
-$node_subscriber2->wait_for_subscription_sync;
+$node_subscriber2->wait_for_subscription_sync(undef, undef, undef,
+	session => $sub2_session);
 
 # Make partition map cache
-$node_publisher->safe_psql('postgres', "INSERT INTO tab5 VALUES (1, 1)");
-$node_publisher->safe_psql('postgres', "UPDATE tab5 SET a = 2 WHERE a = 1");
+$pub_session->query(
+	qq(
+	INSERT INTO tab5 VALUES (1, 1);
+	UPDATE tab5 SET a = 2 WHERE a = 1;
+));
 
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT a, b FROM tab5 ORDER BY 1");
+$result = $sub2_session->query("SELECT a, b FROM tab5 ORDER BY 1");
 is($result, qq(2|1), 'updates of tab5 replicated correctly');
 
 # Change the column order of partition on subscriber
-$node_subscriber2->safe_psql(
-	'postgres', q{
+$sub2_session->query(
+	q{
 	ALTER TABLE tab5 DETACH PARTITION tab5_1;
 	ALTER TABLE tab5_1 DROP COLUMN b;
 	ALTER TABLE tab5_1 ADD COLUMN b int;
 	ALTER TABLE tab5 ATTACH PARTITION tab5_1 DEFAULT});
 
-$node_publisher->safe_psql('postgres', "UPDATE tab5 SET a = 3 WHERE a = 2");
+$pub_session->query("UPDATE tab5 SET a = 3 WHERE a = 2");
 
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT a, b, c FROM tab5 ORDER BY 1");
+$result = $sub2_session->query("SELECT a, b, c FROM tab5 ORDER BY 1");
 is($result, qq(3|1|),
 	'updates of tab5 replicated correctly after altering table on subscriber'
 );
 
 # Test that replication into the partitioned target table continues to
 # work correctly when the published table is altered.
-$node_publisher->safe_psql(
-	'postgres', q{
+$pub_session->query(
+	qq(
 	ALTER TABLE tab5 DROP COLUMN b, ADD COLUMN c INT;
-	ALTER TABLE tab5 ADD COLUMN b INT;});
+	ALTER TABLE tab5 ADD COLUMN b INT;
 
-$node_publisher->safe_psql('postgres', "UPDATE tab5 SET c = 1 WHERE a = 3");
+	UPDATE tab5 SET c = 1 WHERE a = 3;
+));
 
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT a, b, c FROM tab5 ORDER BY 1");
+$result = $sub2_session->query("SELECT a, b, c FROM tab5 ORDER BY 1");
 is($result, qq(3||1),
 	'updates of tab5 replicated correctly after altering table on publisher');
 
 # Test that replication works correctly as long as the leaf partition
 # has the necessary REPLICA IDENTITY, even though the actual target
 # partitioned table does not.
-$node_subscriber2->safe_psql('postgres',
-	"ALTER TABLE tab5 REPLICA IDENTITY NOTHING");
+$sub2_session->query("ALTER TABLE tab5 REPLICA IDENTITY NOTHING");
 
-$node_publisher->safe_psql('postgres', "UPDATE tab5 SET a = 4 WHERE a = 3");
+$pub_session->query("UPDATE tab5 SET a = 4 WHERE a = 3");
 
-$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub2', undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber2->safe_psql('postgres',
-	"SELECT a, b, c FROM tab5_1 ORDER BY 1");
+$result = $sub2_session->query("SELECT a, b, c FROM tab5_1 ORDER BY 1");
 is($result, qq(4||1), 'updates of tab5 replicated correctly');
+
+$pub_session->quit;
+$sub1_session->quit;
+$sub2_session->quit;
 
 # Validate we didn't neglect to cleanup any resources on either subscriber.
 foreach my $node ($node_subscriber1, $node_subscriber2)
