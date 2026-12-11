@@ -40,18 +40,21 @@ $node_B->init(allows_streaming => 'logical');
 $node_B->append_conf('postgresql.conf', 'track_commit_timestamp = on');
 $node_B->start;
 
+# Run the statements and the waits for catchup in one session per node.
+my $session_A = $node_A->background_psql('postgres');
+my $session_B = $node_B->background_psql('postgres');
+
 # Create table on node_A
-$node_A->safe_psql('postgres', "CREATE TABLE $tab (a int PRIMARY KEY)");
+$session_A->query("CREATE TABLE $tab (a int PRIMARY KEY)");
 
 # Create the same table on node_B
-$node_B->safe_psql('postgres', "CREATE TABLE $tab (a int PRIMARY KEY)");
+$session_B->query("CREATE TABLE $tab (a int PRIMARY KEY)");
 
 # Setup logical replication
 # node_A (pub) -> node_B (sub)
 my $node_A_connstr = $node_A->connstr . ' dbname=postgres';
-$node_A->safe_psql('postgres', "CREATE PUBLICATION tap_pub_A FOR TABLE $tab");
-$node_B->safe_psql(
-	'postgres', "
+$session_A->query("CREATE PUBLICATION tap_pub_A FOR TABLE $tab");
+$session_B->query("
 	CREATE SUBSCRIPTION $subname_BA
 	CONNECTION '$node_A_connstr application_name=$subname_BA'
 	PUBLICATION tap_pub_A
@@ -59,17 +62,22 @@ $node_B->safe_psql(
 
 # node_B (pub) -> node_A (sub)
 my $node_B_connstr = $node_B->connstr . ' dbname=postgres';
-$node_B->safe_psql('postgres', "CREATE PUBLICATION tap_pub_B FOR TABLE $tab");
-$node_A->safe_psql(
-	'postgres', "
+$session_B->query("CREATE PUBLICATION tap_pub_B FOR TABLE $tab");
+$session_A->query("
 	CREATE SUBSCRIPTION $subname_AB
 	CONNECTION '$node_B_connstr application_name=$subname_AB'
 	PUBLICATION tap_pub_B
 	WITH (origin = none, copy_data = off)");
 
 # Wait for initial table sync to finish
-$node_A->wait_for_subscription_sync($node_B, $subname_AB);
-$node_B->wait_for_subscription_sync($node_A, $subname_BA);
+$node_A->wait_for_subscription_sync(
+	$node_B, $subname_AB, undef,
+	session => $session_A,
+	publisher_session => $session_B);
+$node_B->wait_for_subscription_sync(
+	$node_A, $subname_BA, undef,
+	session => $session_B,
+	publisher_session => $session_A);
 
 is(1, 1, 'Bidirectional replication setup is complete');
 
@@ -79,70 +87,73 @@ is(1, 1, 'Bidirectional replication setup is complete');
 ###############################################################################
 
 # insert a record
-$node_A->safe_psql('postgres', "INSERT INTO $tab VALUES (11);");
-$node_B->safe_psql('postgres', "INSERT INTO $tab VALUES (21);");
+$session_A->query("INSERT INTO $tab VALUES (11);");
+$session_B->query("INSERT INTO $tab VALUES (21);");
 
-$node_A->wait_for_catchup($subname_BA);
-$node_B->wait_for_catchup($subname_AB);
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
 # check that transaction was committed on subscriber(s)
-$result = $node_A->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_A->query("SELECT * FROM $tab ORDER BY 1;");
 is( $result, qq(11
 21),
 	'Inserted successfully without leading to infinite recursion in bidirectional replication setup'
 );
-$result = $node_B->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_B->query("SELECT * FROM $tab ORDER BY 1;");
 is( $result, qq(11
 21),
 	'Inserted successfully without leading to infinite recursion in bidirectional replication setup'
 );
 
-$node_A->safe_psql('postgres', "DELETE FROM $tab;");
+$session_A->query("DELETE FROM $tab;");
 
-$node_A->wait_for_catchup($subname_BA);
-$node_B->wait_for_catchup($subname_AB);
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
 ###############################################################################
 # Check that remote data of node_B (that originated from node_C) is not
 # published to node_A.
 ###############################################################################
-$result = $node_A->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_A->query("SELECT * FROM $tab ORDER BY 1;");
 is($result, qq(), 'Check existing data');
 
-$result = $node_B->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_B->query("SELECT * FROM $tab ORDER BY 1;");
 is($result, qq(), 'Check existing data');
 
 # Initialize node node_C
 my $node_C = PostgreSQL::Test::Cluster->new('node_C');
 $node_C->init(allows_streaming => 'logical');
 $node_C->start;
+my $session_C = $node_C->background_psql('postgres');
 
-$node_C->safe_psql('postgres', "CREATE TABLE $tab (a int PRIMARY KEY)");
+$session_C->query("CREATE TABLE $tab (a int PRIMARY KEY)");
 
 # Setup logical replication
 # node_C (pub) -> node_B (sub)
 my $node_C_connstr = $node_C->connstr . ' dbname=postgres';
-$node_C->safe_psql('postgres', "CREATE PUBLICATION tap_pub_C FOR TABLE $tab");
-$node_B->safe_psql(
-	'postgres', "
+$session_C->query("CREATE PUBLICATION tap_pub_C FOR TABLE $tab");
+$session_B->query("
 	CREATE SUBSCRIPTION $subname_BC
 	CONNECTION '$node_C_connstr application_name=$subname_BC'
 	PUBLICATION tap_pub_C
 	WITH (origin = none)");
-$node_B->wait_for_subscription_sync($node_C, $subname_BC);
+$node_B->wait_for_subscription_sync(
+	$node_C, $subname_BC, undef,
+	session => $session_B,
+	publisher_session => $session_C);
 
 # insert a record
-$node_C->safe_psql('postgres', "INSERT INTO $tab VALUES (32);");
+$session_C->query("INSERT INTO $tab VALUES (32);");
 
-$node_C->wait_for_catchup($subname_BC);
-$node_B->wait_for_catchup($subname_AB);
-$node_A->wait_for_catchup($subname_BA);
+$node_C->wait_for_catchup($subname_BC, undef, undef, session => $session_C);
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
 
-$result = $node_B->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_B->query("SELECT * FROM $tab ORDER BY 1;");
 is($result, qq(32), 'The node_C data replicated to node_B');
 
 # check that the data published from node_C to node_B is not sent to node_A
-$result = $node_A->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_A->query("SELECT * FROM $tab ORDER BY 1;");
 is($result, qq(),
 	'Remote data originating from another node (not the publisher) is not replicated when origin parameter is none'
 );
@@ -152,34 +163,34 @@ is($result, qq(),
 # delete a row that was previously modified by a different source.
 ###############################################################################
 
-$node_B->safe_psql('postgres', "DELETE FROM $tab;");
+$session_B->query("DELETE FROM $tab;");
 
-$node_A->safe_psql('postgres', "INSERT INTO $tab VALUES (32);");
+$session_A->query("INSERT INTO $tab VALUES (32);");
 
-$node_A->wait_for_catchup($subname_BA);
-$node_B->wait_for_catchup($subname_AB);
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
-$result = $node_B->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_B->query("SELECT * FROM $tab ORDER BY 1;");
 is($result, qq(32), 'The node_A data replicated to node_B');
 
 # The update should update the row on node B that was inserted by node A.
-$node_C->safe_psql('postgres', "UPDATE $tab SET a = 33 WHERE a = 32;");
+$session_C->query("UPDATE $tab SET a = 33 WHERE a = 32;");
 
 $node_B->wait_for_log(
 	qr/conflict detected on relation "public.$tab_unquoted": conflict=update_origin_differs.*\n.*DETAIL:.* Updating the row that was modified by a different origin ".*" in transaction [0-9]+ at .*: local row \(32\), remote row \(33\), replica identity \(a\)=\(32\)./
 );
 
-$node_B->safe_psql('postgres', "DELETE FROM $tab;");
-$node_A->safe_psql('postgres', "INSERT INTO $tab VALUES (33);");
+$session_B->query("DELETE FROM $tab;");
+$session_A->query("INSERT INTO $tab VALUES (33);");
 
-$node_A->wait_for_catchup($subname_BA);
-$node_B->wait_for_catchup($subname_AB);
+$node_A->wait_for_catchup($subname_BA, undef, undef, session => $session_A);
+$node_B->wait_for_catchup($subname_AB, undef, undef, session => $session_B);
 
-$result = $node_B->safe_psql('postgres', "SELECT * FROM $tab ORDER BY 1;");
+$result = $session_B->query("SELECT * FROM $tab ORDER BY 1;");
 is($result, qq(33), 'The node_A data replicated to node_B');
 
 # The delete should remove the row on node B that was inserted by node A.
-$node_C->safe_psql('postgres', "DELETE FROM $tab WHERE a = 33;");
+$session_C->query("DELETE FROM $tab WHERE a = 33;");
 
 $node_B->wait_for_log(
 	qr/conflict detected on relation "public.$tab_unquoted": conflict=delete_origin_differs.*\n.*DETAIL:.* Deleting the row that was modified by a different origin ".*" in transaction [0-9]+ at .*: local row \(33\), replica identity \(a\)=\(33\).*/
@@ -187,7 +198,9 @@ $node_B->wait_for_log(
 
 # The remaining tests no longer test conflict detection.
 $node_B->append_conf('postgresql.conf', 'track_commit_timestamp = off');
+$session_B->quit;
 $node_B->restart;
+$session_B = $node_B->background_psql('postgres');
 
 ###############################################################################
 # Specifying origin = NONE indicates that the publisher should only replicate the
@@ -208,31 +221,33 @@ like(
 	"Create subscription with origin = none and copy_data when the publisher has subscribed same table"
 );
 
-$node_A->wait_for_subscription_sync($node_B, $subname_AB2);
+$node_A->wait_for_subscription_sync(
+	$node_B, $subname_AB2, undef,
+	session => $session_A,
+	publisher_session => $session_B);
 
 # Alter subscription ... refresh publication should be successful when no new
 # table is added
-$node_A->safe_psql(
-	'postgres', "
+$session_A->query("
         ALTER SUBSCRIPTION $subname_AB2 REFRESH PUBLICATION");
 
 # Check Alter subscription ... refresh publication when there is a new
 # table that is subscribing data from a different publication
-$node_A->safe_psql('postgres', "CREATE TABLE tab_new (a int PRIMARY KEY)");
-$node_B->safe_psql('postgres', "CREATE TABLE tab_new (a int PRIMARY KEY)");
+$session_A->query("CREATE TABLE tab_new (a int PRIMARY KEY)");
+$session_B->query("CREATE TABLE tab_new (a int PRIMARY KEY)");
 
 # add a new table to the publication
-$node_A->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_A ADD TABLE tab_new");
-$node_B->safe_psql(
-	'postgres', "
+$session_A->query("ALTER PUBLICATION tap_pub_A ADD TABLE tab_new");
+$session_B->query("
         ALTER SUBSCRIPTION $subname_BA REFRESH PUBLICATION");
 
-$node_B->wait_for_subscription_sync($node_A, $subname_BA);
+$node_B->wait_for_subscription_sync(
+	$node_A, $subname_BA, undef,
+	session => $session_B,
+	publisher_session => $session_A);
 
 # add a new table to the publication
-$node_B->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_B ADD TABLE tab_new");
+$session_B->query("ALTER PUBLICATION tap_pub_B ADD TABLE tab_new");
 
 # Alter subscription ... refresh publication should log a warning when a new
 # table on the publisher is subscribing data from a different publication
@@ -248,21 +263,21 @@ like(
 # Ensure that relation has reached 'ready' state before we try to drop it
 my $synced_query =
   "SELECT count(1) = 0 FROM pg_subscription_rel WHERE srsubstate NOT IN ('r');";
-$node_A->poll_query_until('postgres', $synced_query)
+$session_A->poll_query_until($synced_query)
   or die "Timed out while waiting for subscriber to synchronize data";
 
-$node_B->wait_for_catchup($subname_AB2);
+$node_B->wait_for_catchup($subname_AB2, undef, undef, session => $session_B);
 
 # clear the operations done by this test
-$node_A->safe_psql(
-	'postgres', qq(
+$session_A->query(
+	qq(
 DROP TABLE tab_new;
 DROP SUBSCRIPTION $subname_AB2;
 DROP SUBSCRIPTION $subname_AB;
 DROP PUBLICATION tap_pub_A;
 ));
-$node_B->safe_psql(
-	'postgres', qq(
+$session_B->query(
+	qq(
 DROP TABLE tab_new;
 DROP SUBSCRIPTION $subname_BA;
 DROP PUBLICATION tap_pub_B;
@@ -292,15 +307,15 @@ DROP PUBLICATION tap_pub_B;
 ###############################################################################
 
 # create a table on node A which will act as a source for a partition on node B
-$node_A->safe_psql(
-	'postgres', qq(
+$session_A->query(
+	qq(
 CREATE TABLE tab_part2(a int);
 CREATE PUBLICATION tap_pub_A FOR TABLE tab_part2;
 ));
 
 # create a partition table on node B
-$node_B->safe_psql(
-	'postgres', qq(
+$session_B->query(
+	qq(
 CREATE TABLE tab_main(a int) PARTITION BY RANGE(a);
 CREATE TABLE tab_part1 PARTITION OF tab_main FOR VALUES FROM (0) TO (5);
 CREATE TABLE tab_part2(a int) PARTITION BY RANGE(a);
@@ -310,16 +325,16 @@ CREATE SUBSCRIPTION tap_sub_A_B CONNECTION '$node_A_connstr' PUBLICATION tap_pub
 ));
 
 # create a table on node C
-$node_C->safe_psql(
-	'postgres', qq(
+$session_C->query(
+	qq(
 CREATE TABLE tab_main(a int);
 CREATE TABLE tab_part2_1(a int);
 ));
 
 # create a logical replication setup between node B and node C with
 # subscription on node C having origin = NONE and copy_data = on
-$node_B->safe_psql(
-	'postgres', qq(
+$session_B->query(
+	qq(
 CREATE PUBLICATION tap_pub_B FOR TABLE tab_main WITH (publish_via_partition_root);
 CREATE PUBLICATION tap_pub_B_2 FOR TABLE tab_part2_1;
 ));
@@ -336,7 +351,7 @@ like(
 	qr/WARNING: ( [A-Z0-9]+:)? subscription "tap_sub_b_c" requested copy_data with origin = NONE but might copy data that had a different origin/,
 	"Create subscription with origin = none and copy_data when the publisher's partition is subscribing from different origin"
 );
-$node_C->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_B_C");
+$session_C->query("DROP SUBSCRIPTION tap_sub_B_C");
 
 ($result, $stdout, $stderr) = $node_C->psql(
 	'postgres', "
@@ -353,26 +368,30 @@ like(
 );
 
 # clear the operations done by this test
-$node_C->safe_psql(
-	'postgres', qq(
+$session_C->query(
+	qq(
 DROP SUBSCRIPTION tap_sub_B_C;
 DROP TABLE tab_main;
 DROP TABLE tab_part2_1;
 ));
-$node_B->safe_psql(
-	'postgres', qq(
+$session_B->query(
+	qq(
 DROP SUBSCRIPTION tap_sub_A_B;
 DROP PUBLICATION tap_pub_B;
 DROP PUBLICATION tap_pub_B_2;
 DROP TABLE tab_main;
 ));
-$node_A->safe_psql(
-	'postgres', qq(
+$session_A->query(
+	qq(
 DROP PUBLICATION tap_pub_A;
 DROP TABLE tab_part2;
 ));
 
 # shutdown
+$session_A->quit;
+$session_B->quit;
+$session_C->quit;
+
 $node_B->stop('fast');
 $node_A->stop('fast');
 $node_C->stop('fast');
