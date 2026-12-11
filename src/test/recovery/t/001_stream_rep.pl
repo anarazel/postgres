@@ -413,14 +413,20 @@ $node_standby_2->append_conf('postgresql.conf',
 # will wait effect in get_slot_xmins above
 $node_standby_2->reload;
 
+# Sessions for the checks below, until nodes are stopped or restarted.
+my $primary_psql = $node_primary->background_psql('postgres');
+my $standby_1_psql = $node_standby_1->background_psql('postgres');
+my $standby_2_psql = $node_standby_2->background_psql('postgres');
+
 # Fetch xmin columns from slot's pg_replication_slots row, after waiting for
-# given boolean condition to be true to ensure we've reached a quiescent state
+# given boolean condition to be true to ensure we've reached a quiescent state.
+# The condition is polled in the session $psql on $node.
 sub get_slot_xmins
 {
-	my ($node, $slotname, $check_expr) = @_;
+	my ($node, $psql, $slotname, $check_expr) = @_;
 
-	$node->poll_query_until(
-		'postgres', qq[
+	$psql->poll_query_until(
+		qq[
 		SELECT $check_expr
 		FROM pg_catalog.pg_replication_slots
 		WHERE slot_name = '$slotname';
@@ -432,44 +438,50 @@ sub get_slot_xmins
 
 # There's no hot standby feedback and there are no logical slots on either peer
 # so xmin and catalog_xmin should be null on both slots.
-my ($xmin, $catalog_xmin) = get_slot_xmins($node_primary, $slotname_1,
+my ($xmin, $catalog_xmin) =
+  get_slot_xmins($node_primary, $primary_psql, $slotname_1,
 	"xmin IS NULL AND catalog_xmin IS NULL");
 is($xmin, '', 'xmin of non-cascaded slot null with no hs_feedback');
 is($catalog_xmin, '',
 	'catalog xmin of non-cascaded slot null with no hs_feedback');
 
-($xmin, $catalog_xmin) = get_slot_xmins($node_standby_1, $slotname_2,
+($xmin, $catalog_xmin) =
+  get_slot_xmins($node_standby_1, $standby_1_psql, $slotname_2,
 	"xmin IS NULL AND catalog_xmin IS NULL");
 is($xmin, '', 'xmin of cascaded slot null with no hs_feedback');
 is($catalog_xmin, '',
 	'catalog xmin of cascaded slot null with no hs_feedback');
 
 # Replication still works?
-$node_primary->safe_psql('postgres', 'CREATE TABLE replayed(val integer);');
+$primary_psql->query('CREATE TABLE replayed(val integer);');
 
 sub replay_check
 {
-	my $newval = $node_primary->safe_psql('postgres',
+	my $newval = $primary_psql->query(
 		'INSERT INTO replayed(val) SELECT coalesce(max(val),0) + 1 AS newval FROM replayed RETURNING val'
 	);
-	$node_primary->wait_for_replay_catchup($node_standby_1);
-	$node_standby_1->wait_for_replay_catchup($node_standby_2, $node_primary);
+	$node_primary->wait_for_replay_catchup(
+		$node_standby_1, undef,
+		session => $primary_psql,
+		standby_session => $standby_1_psql);
+	$node_standby_1->wait_for_replay_catchup(
+		$node_standby_2, $node_primary,
+		session => $standby_1_psql,
+		standby_session => $standby_2_psql);
 
-	$node_standby_1->safe_psql('postgres',
-		qq[SELECT 1 FROM replayed WHERE val = $newval])
+	$standby_1_psql->query(qq[SELECT 1 FROM replayed WHERE val = $newval])
 	  or die "standby_1 didn't replay primary value $newval";
-	$node_standby_2->safe_psql('postgres',
-		qq[SELECT 1 FROM replayed WHERE val = $newval])
+	$standby_2_psql->query(qq[SELECT 1 FROM replayed WHERE val = $newval])
 	  or die "standby_2 didn't replay standby_1 value $newval";
 	return;
 }
 
 replay_check();
 
-my $evttrig = $node_standby_1->safe_psql('postgres',
+my $evttrig = $standby_1_psql->query(
 	"SELECT evtname FROM pg_event_trigger WHERE evtevent = 'login'");
 is($evttrig, 'on_login_trigger', 'Name of login trigger');
-$evttrig = $node_standby_2->safe_psql('postgres',
+$evttrig = $standby_2_psql->query(
 	"SELECT evtname FROM pg_event_trigger WHERE evtevent = 'login'");
 is($evttrig, 'on_login_trigger', 'Name of login trigger');
 
@@ -477,29 +489,29 @@ note "enabling hot_standby_feedback";
 
 # Enable hs_feedback. The slot should gain an xmin. We set the status interval
 # so we'll see the results promptly.
-$node_standby_1->safe_psql('postgres',
-	'ALTER SYSTEM SET hot_standby_feedback = on;');
+$standby_1_psql->query('ALTER SYSTEM SET hot_standby_feedback = on;');
 $node_standby_1->reload;
-$node_standby_2->safe_psql('postgres',
-	'ALTER SYSTEM SET hot_standby_feedback = on;');
+$standby_2_psql->query('ALTER SYSTEM SET hot_standby_feedback = on;');
 $node_standby_2->reload;
 replay_check();
 
-($xmin, $catalog_xmin) = get_slot_xmins($node_primary, $slotname_1,
+($xmin, $catalog_xmin) =
+  get_slot_xmins($node_primary, $primary_psql, $slotname_1,
 	"xmin IS NOT NULL AND catalog_xmin IS NULL");
 isnt($xmin, '', 'xmin of non-cascaded slot non-null with hs feedback');
 is($catalog_xmin, '',
 	'catalog xmin of non-cascaded slot still null with hs_feedback');
 
-my ($xmin1, $catalog_xmin1) = get_slot_xmins($node_standby_1, $slotname_2,
+my ($xmin1, $catalog_xmin1) =
+  get_slot_xmins($node_standby_1, $standby_1_psql, $slotname_2,
 	"xmin IS NOT NULL AND catalog_xmin IS NULL");
 isnt($xmin1, '', 'xmin of cascaded slot non-null with hs feedback');
 is($catalog_xmin1, '',
 	'catalog xmin of cascaded slot still null with hs_feedback');
 
 note "doing some work to advance xmin";
-$node_primary->safe_psql(
-	'postgres', q{
+$primary_psql->query(
+	q{
 do $$
 begin
   for i in 10000..11000 loop
@@ -513,11 +525,12 @@ begin
 end$$;
 });
 
-$node_primary->safe_psql('postgres', 'VACUUM;');
-$node_primary->safe_psql('postgres', 'CHECKPOINT;');
+$primary_psql->query('VACUUM;');
+$primary_psql->query('CHECKPOINT;');
 
 my ($xmin2, $catalog_xmin2) =
-  get_slot_xmins($node_primary, $slotname_1, "xmin <> '$xmin'");
+  get_slot_xmins($node_primary, $primary_psql, $slotname_1,
+	"xmin <> '$xmin'");
 note "primary slot's new xmin $xmin2, old xmin $xmin";
 isnt($xmin2, $xmin, 'xmin of non-cascaded slot with hs feedback has changed');
 is($catalog_xmin2, '',
@@ -525,7 +538,8 @@ is($catalog_xmin2, '',
 );
 
 ($xmin2, $catalog_xmin2) =
-  get_slot_xmins($node_standby_1, $slotname_2, "xmin <> '$xmin1'");
+  get_slot_xmins($node_standby_1, $standby_1_psql, $slotname_2,
+	"xmin <> '$xmin1'");
 note "standby_1 slot's new xmin $xmin2, old xmin $xmin1";
 isnt($xmin2, $xmin1, 'xmin of cascaded slot with hs feedback has changed');
 is($catalog_xmin2, '',
@@ -534,21 +548,21 @@ is($catalog_xmin2, '',
 note "disabling hot_standby_feedback";
 
 # Disable hs_feedback. Xmin should be cleared.
-$node_standby_1->safe_psql('postgres',
-	'ALTER SYSTEM SET hot_standby_feedback = off;');
+$standby_1_psql->query('ALTER SYSTEM SET hot_standby_feedback = off;');
 $node_standby_1->reload;
-$node_standby_2->safe_psql('postgres',
-	'ALTER SYSTEM SET hot_standby_feedback = off;');
+$standby_2_psql->query('ALTER SYSTEM SET hot_standby_feedback = off;');
 $node_standby_2->reload;
 replay_check();
 
-($xmin, $catalog_xmin) = get_slot_xmins($node_primary, $slotname_1,
+($xmin, $catalog_xmin) =
+  get_slot_xmins($node_primary, $primary_psql, $slotname_1,
 	"xmin IS NULL AND catalog_xmin IS NULL");
 is($xmin, '', 'xmin of non-cascaded slot null with hs feedback reset');
 is($catalog_xmin, '',
 	'catalog xmin of non-cascaded slot still null with hs_feedback reset');
 
-($xmin, $catalog_xmin) = get_slot_xmins($node_standby_1, $slotname_2,
+($xmin, $catalog_xmin) =
+  get_slot_xmins($node_standby_1, $standby_1_psql, $slotname_2,
 	"xmin IS NULL AND catalog_xmin IS NULL");
 is($xmin, '', 'xmin of cascaded slot null with hs feedback reset');
 is($catalog_xmin, '',
@@ -560,51 +574,55 @@ $node_standby_2->enable_streaming($node_primary);
 $node_standby_2->reload;
 
 # The WAL receiver should have generated some IO statistics.
-my $stats_reads = $node_standby_1->safe_psql(
-	'postgres',
+my $stats_reads = $standby_1_psql->query(
 	qq{SELECT sum(writes) > 0 FROM pg_stat_io
    WHERE backend_type = 'walreceiver' AND object = 'wal'});
 is($stats_reads, 't', "WAL receiver generates statistics for WAL writes");
 
 # be sure do not streaming from cascade
+$standby_1_psql->quit;
 $node_standby_1->stop;
 
-my $newval = $node_primary->safe_psql('postgres',
+my $newval = $primary_psql->query(
 	'INSERT INTO replayed(val) SELECT coalesce(max(val),0) + 1 AS newval FROM replayed RETURNING val'
 );
-$node_primary->wait_for_catchup($node_standby_2);
-my $is_replayed = $node_standby_2->safe_psql('postgres',
-	qq[SELECT 1 FROM replayed WHERE val = $newval]);
+$node_primary->wait_for_catchup(
+	$node_standby_2, undef, undef,
+	session => $primary_psql,
+	standby_session => $standby_2_psql);
+my $is_replayed =
+  $standby_2_psql->query(qq[SELECT 1 FROM replayed WHERE val = $newval]);
 is($is_replayed, qq(1), "standby_2 didn't replay primary value $newval");
+$standby_2_psql->quit;
 
 # Drop any existing slots on the primary, for the follow-up tests.
-$node_primary->safe_psql('postgres',
+$primary_psql->query(
 	"SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots;");
 
 # Test physical slot advancing and its durability.  Create a new slot on
 # the primary, not used by any of the standbys. This reserves WAL at creation.
 my $phys_slot = 'phys_slot';
-$node_primary->safe_psql('postgres',
+$primary_psql->query(
 	"SELECT pg_create_physical_replication_slot('$phys_slot', true);");
 # Generate some WAL, and switch to a new segment, used to check that
 # the previous segment is correctly getting recycled as the slot advancing
 # would recompute the minimum LSN calculated across all slots.
-my $segment_removed = $node_primary->safe_psql('postgres',
-	'SELECT pg_walfile_name(pg_current_wal_lsn())');
+my $segment_removed =
+  $primary_psql->query('SELECT pg_walfile_name(pg_current_wal_lsn())');
 chomp($segment_removed);
 $node_primary->advance_wal(1);
-my $current_lsn =
-  $node_primary->safe_psql('postgres', "SELECT pg_current_wal_lsn();");
+my $current_lsn = $primary_psql->query("SELECT pg_current_wal_lsn();");
 chomp($current_lsn);
 my $psql_rc = $node_primary->psql('postgres',
 	"SELECT pg_replication_slot_advance('$phys_slot', '$current_lsn'::pg_lsn);"
 );
 is($psql_rc, '0', 'slot advancing with physical slot');
-my $phys_restart_lsn_pre = $node_primary->safe_psql('postgres',
+my $phys_restart_lsn_pre = $primary_psql->query(
 	"SELECT restart_lsn from pg_replication_slots WHERE slot_name = '$phys_slot';"
 );
 chomp($phys_restart_lsn_pre);
 # Slot advance should persist across clean restarts.
+$primary_psql->quit;
 $node_primary->restart;
 my $phys_restart_lsn_post = $node_primary->safe_psql('postgres',
 	"SELECT restart_lsn from pg_replication_slots WHERE slot_name = '$phys_slot';"
