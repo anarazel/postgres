@@ -22,11 +22,14 @@ max_wal_size = 4MB
 log_checkpoints = yes
 ));
 $node_primary->start;
-$node_primary->safe_psql('postgres',
-	"SELECT pg_create_physical_replication_slot('rep1')");
+
+# Session on the primary until it is stopped.
+my $primary_psql = $node_primary->background_psql('postgres');
+
+$primary_psql->query("SELECT pg_create_physical_replication_slot('rep1')");
 
 # The slot state and remain should be null before the first connection
-my $result = $node_primary->safe_psql('postgres',
+my $result = $primary_psql->query(
 	"SELECT restart_lsn IS NULL, wal_status is NULL, safe_wal_size is NULL FROM pg_replication_slots WHERE slot_name = 'rep1'"
 );
 is($result, "t|t|t", 'check the state of non-reserved slot is "unknown"');
@@ -55,27 +58,27 @@ $node_primary->wait_for_slot_catchup('rep1', 'restart',
 $node_standby->stop;
 
 # Preparation done, the slot is the state "reserved" now
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status, safe_wal_size IS NULL FROM pg_replication_slots WHERE slot_name = 'rep1'"
 );
 is($result, "reserved|t", 'check the catching-up state');
 
 # Advance WAL by one segment (= 1MB) on primary
 $node_primary->advance_wal(1);
-$node_primary->safe_psql('postgres', "CHECKPOINT;");
+$primary_psql->query("CHECKPOINT;");
 
 # The slot is always "safe" when fitting max_wal_size
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status, safe_wal_size IS NULL FROM pg_replication_slots WHERE slot_name = 'rep1'"
 );
 is($result, "reserved|t",
 	'check that it is safe if WAL fits in max_wal_size');
 
 $node_primary->advance_wal(4);
-$node_primary->safe_psql('postgres', "CHECKPOINT;");
+$primary_psql->query("CHECKPOINT;");
 
 # The slot is always "safe" when max_slot_wal_keep_size is not set
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status, safe_wal_size IS NULL FROM pg_replication_slots WHERE slot_name = 'rep1'"
 );
 is($result, "reserved|t", 'check that slot is working');
@@ -98,16 +101,16 @@ $node_primary->reload;
 
 # The slot is in safe state.
 
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status FROM pg_replication_slots WHERE slot_name = 'rep1'");
 is($result, "reserved", 'check that max_slot_wal_keep_size is working');
 
 # Advance WAL again then checkpoint, reducing remain by 2 MB.
 $node_primary->advance_wal(2);
-$node_primary->safe_psql('postgres', "CHECKPOINT;");
+$primary_psql->query("CHECKPOINT;");
 
 # The slot is still working
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status FROM pg_replication_slots WHERE slot_name = 'rep1'");
 is($result, "reserved",
 	'check that slot remains reserved after advancing WAL');
@@ -119,17 +122,17 @@ $node_primary->wait_for_slot_catchup('rep1', 'restart',
 $node_standby->stop;
 
 # wal_keep_size overrides max_slot_wal_keep_size
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"ALTER SYSTEM SET wal_keep_size to '8MB'; SELECT pg_reload_conf();");
 # Advance WAL again, reducing remain by 6 MB.
 $node_primary->advance_wal(6);
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status as remain FROM pg_replication_slots WHERE slot_name = 'rep1'"
 );
 is($result, "extended",
 	'check that wal_keep_size overrides max_slot_wal_keep_size');
 # restore wal_keep_size
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"ALTER SYSTEM SET wal_keep_size to 0; SELECT pg_reload_conf();");
 
 # The standby can reconnect to primary
@@ -142,18 +145,18 @@ $node_standby->stop;
 $node_primary->advance_wal(6);
 
 # Slot gets into 'extended' state
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status FROM pg_replication_slots WHERE slot_name = 'rep1'");
 is($result, "extended", 'check that the slot state changes to "extended"');
 
 # do checkpoint so that the next checkpoint runs too early
-$node_primary->safe_psql('postgres', "CHECKPOINT;");
+$primary_psql->query("CHECKPOINT;");
 
 # Advance WAL again without checkpoint; remain goes to 0.
 $node_primary->advance_wal(1);
 
 # Slot gets into 'unreserved' state and safe_wal_size is negative
-$result = $node_primary->safe_psql('postgres',
+$result = $primary_psql->query(
 	"SELECT wal_status, safe_wal_size <= 0 FROM pg_replication_slots WHERE slot_name = 'rep1'"
 );
 is($result, "unreserved|t",
@@ -172,10 +175,10 @@ ok( !$node_standby->log_contains(
 	'check that required WAL segments are still available');
 
 # Create one checkpoint, to improve stability of the next steps
-$node_primary->safe_psql('postgres', "CHECKPOINT;");
+$primary_psql->query("CHECKPOINT;");
 
 # Prevent other checkpoints from occurring while advancing WAL segments
-$node_primary->safe_psql('postgres',
+$primary_psql->query(
 	"ALTER SYSTEM SET max_wal_size='40MB'; SELECT pg_reload_conf()");
 
 # Advance WAL again. The slot loses the oldest segment by the next checkpoint
@@ -183,9 +186,9 @@ my $logstart = -s $node_primary->logfile;
 $node_primary->advance_wal(7);
 
 # Now create another checkpoint and wait until the WARNING is issued
-$node_primary->safe_psql('postgres',
+$primary_psql->query(
 	'ALTER SYSTEM RESET max_wal_size; SELECT pg_reload_conf()');
-$node_primary->safe_psql('postgres', "CHECKPOINT;");
+$primary_psql->query("CHECKPOINT;");
 my $invalidated = 0;
 for (my $i = 0; $i < 10 * $PostgreSQL::Test::Utils::timeout_default; $i++)
 {
@@ -199,8 +202,7 @@ for (my $i = 0; $i < 10 * $PostgreSQL::Test::Utils::timeout_default; $i++)
 }
 ok($invalidated, 'check that slot invalidation has been logged');
 
-$result = $node_primary->safe_psql(
-	'postgres',
+$result = $primary_psql->query(
 	qq[
 	SELECT slot_name, active, restart_lsn IS NULL, wal_status, safe_wal_size
 	FROM pg_replication_slots WHERE slot_name = 'rep1']);
@@ -224,14 +226,13 @@ ok($checkpoint_ended, 'waited for checkpoint to end');
 # see bug #17103: https://postgr.es/m/17103-004130e8f27782c9@postgresql.org
 # Test for this by creating a new slot and comparing its restart LSN
 # to the oldest existing file.
-my $redoseg = $node_primary->safe_psql('postgres',
+my $redoseg = $primary_psql->query(
 	"SELECT pg_walfile_name(lsn) FROM pg_create_physical_replication_slot('s2', true)"
 );
-my $oldestseg = $node_primary->safe_psql('postgres',
+my $oldestseg = $primary_psql->query(
 	"SELECT pg_ls_dir AS f FROM pg_ls_dir('pg_wal') WHERE pg_ls_dir ~ '^[0-9A-F]{24}\$' ORDER BY 1 LIMIT 1"
 );
-$node_primary->safe_psql('postgres',
-	qq[SELECT pg_drop_replication_slot('s2')]);
+$primary_psql->query(qq[SELECT pg_drop_replication_slot('s2')]);
 is($oldestseg, $redoseg, "check that segments have been removed");
 
 # The standby no longer can connect to the primary
@@ -252,6 +253,7 @@ for (my $i = 0; $i < 10 * $PostgreSQL::Test::Utils::timeout_default; $i++)
 }
 ok($failed, 'check that replication has been broken');
 
+$primary_psql->quit;
 $node_primary->stop;
 $node_standby->stop;
 
