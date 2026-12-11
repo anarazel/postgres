@@ -18,78 +18,80 @@ sub run_test
 	RewindTest::setup_cluster($test_mode);
 	RewindTest::start_primary();
 
-	# Create an in-place tablespace with some data on it.
-	primary_psql("CREATE TABLESPACE space_test LOCATION ''");
-	primary_psql("CREATE TABLE space_tbl (d text) TABLESPACE space_test");
 	primary_psql(
-		"INSERT INTO space_tbl VALUES ('in primary, before promotion')");
+		q{
+		-- Create an in-place tablespace with some data on it.
+		CREATE TABLESPACE space_test LOCATION '';
+		CREATE TABLE space_tbl (d text) TABLESPACE space_test;
+		INSERT INTO space_tbl VALUES ('in primary, before promotion');
 
-	# Create a test table and insert a row in primary.
-	primary_psql("CREATE TABLE tbl1 (d text)");
-	primary_psql("INSERT INTO tbl1 VALUES ('in primary')");
+		-- Create a test table and insert a row in primary.
+		CREATE TABLE tbl1 (d text);
+		INSERT INTO tbl1 VALUES ('in primary');
 
-	# This test table will be used to test truncation, i.e. the table
-	# is extended in the old primary after promotion
-	primary_psql("CREATE TABLE trunc_tbl (d text)");
-	primary_psql("INSERT INTO trunc_tbl VALUES ('in primary')");
+		-- This test table will be used to test truncation, i.e. the table
+		-- is extended in the old primary after promotion
+		CREATE TABLE trunc_tbl (d text);
+		INSERT INTO trunc_tbl VALUES ('in primary');
 
-	# This test table will be used to test the "copy-tail" case, i.e. the
-	# table is truncated in the old primary after promotion
-	primary_psql("CREATE TABLE tail_tbl (id integer, d text)");
-	primary_psql("INSERT INTO tail_tbl VALUES (0, 'in primary')");
+		-- This test table will be used to test the "copy-tail" case, i.e. the
+		-- table is truncated in the old primary after promotion
+		CREATE TABLE tail_tbl (id integer, d text);
+		INSERT INTO tail_tbl VALUES (0, 'in primary');
 
-	# This test table is dropped in the old primary after promotion.
-	primary_psql("CREATE TABLE drop_tbl (d text)");
-	primary_psql("INSERT INTO drop_tbl VALUES ('in primary')");
+		-- This test table is dropped in the old primary after promotion.
+		CREATE TABLE drop_tbl (d text);
+		INSERT INTO drop_tbl VALUES ('in primary');
 
-	primary_psql("CHECKPOINT");
+		CHECKPOINT;
+	});
 
 	RewindTest::create_standby($test_mode);
 
 	# Insert additional data on primary that will be replicated to standby
-	primary_psql("INSERT INTO tbl1 values ('in primary, before promotion')");
 	primary_psql(
-		"INSERT INTO trunc_tbl values ('in primary, before promotion')");
-	primary_psql(
-		"INSERT INTO tail_tbl SELECT g, 'in primary, before promotion: ' || g FROM generate_series(1, 10000) g"
-	);
+		q{
+		INSERT INTO tbl1 values ('in primary, before promotion');
+		INSERT INTO trunc_tbl values ('in primary, before promotion');
+		INSERT INTO tail_tbl SELECT g, 'in primary, before promotion: ' || g FROM generate_series(1, 10000) g;
 
-	primary_psql('CHECKPOINT');
+		CHECKPOINT;
+	});
 
 	RewindTest::promote_standby();
 
-	# Insert a row in the old primary. This causes the primary and standby
-	# to have "diverged", it's no longer possible to just apply the
-	# standby's logs over primary directory - you need to rewind.
-	primary_psql("INSERT INTO tbl1 VALUES ('in primary, after promotion')");
+	primary_psql(
+		q{
+		-- Insert a row in the old primary. This causes the primary and standby
+		-- to have "diverged", it's no longer possible to just apply the
+		-- standby's logs over primary directory - you need to rewind.
+		INSERT INTO tbl1 VALUES ('in primary, after promotion');
+
+		-- Insert enough rows to trunc_tbl to extend the file. pg_rewind should
+		-- truncate it back to the old size.
+		INSERT INTO trunc_tbl SELECT 'in primary, after promotion: ' || g FROM generate_series(1, 10000) g;
+
+		-- Truncate tail_tbl. pg_rewind should copy back the truncated part
+		-- (We cannot use an actual TRUNCATE command here, as that creates a
+		-- whole new relfilenode)
+		DELETE FROM tail_tbl WHERE id > 10;
+		VACUUM tail_tbl;
+
+		-- Drop drop_tbl. pg_rewind should copy it back.
+		insert into drop_tbl values ('in primary, after promotion');
+		DROP TABLE drop_tbl;
+
+		-- Insert some data in the in-place tablespace.
+		INSERT INTO space_tbl VALUES ('in primary, after promotion');
+	});
 
 	# Also insert a new row in the standby, which won't be present in the
-	# old primary.
-	standby_psql("INSERT INTO tbl1 VALUES ('in standby, after promotion')");
-
-	# Insert enough rows to trunc_tbl to extend the file. pg_rewind should
-	# truncate it back to the old size.
-	primary_psql(
-		"INSERT INTO trunc_tbl SELECT 'in primary, after promotion: ' || g FROM generate_series(1, 10000) g"
-	);
-
-	# Truncate tail_tbl. pg_rewind should copy back the truncated part
-	# (We cannot use an actual TRUNCATE command here, as that creates a
-	# whole new relfilenode)
-	primary_psql("DELETE FROM tail_tbl WHERE id > 10");
-	primary_psql("VACUUM tail_tbl");
-
-	# Drop drop_tbl. pg_rewind should copy it back.
-	primary_psql(
-		"insert into drop_tbl values ('in primary, after promotion')");
-	primary_psql("DROP TABLE drop_tbl");
-
-	# Insert some data in the in-place tablespace for the old primary and
-	# the standby.
-	primary_psql(
-		"INSERT INTO space_tbl VALUES ('in primary, after promotion')");
+	# old primary, and some data in the in-place tablespace.
 	standby_psql(
-		"INSERT INTO space_tbl VALUES ('in standby, after promotion')");
+		q{
+		INSERT INTO tbl1 VALUES ('in standby, after promotion');
+		INSERT INTO space_tbl VALUES ('in standby, after promotion');
+	});
 
 	# Before running pg_rewind, do a couple of extra tests with several
 	# option combinations.  As the code paths taken by those tests

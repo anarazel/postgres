@@ -64,14 +64,14 @@ our @EXPORT = qw(
 our $node_primary;
 our $node_standby;
 
+# Run SQL commands on the primary or the standby.  Like with safe_psql(), each
+# of several statements is executed in its own transaction.
 sub primary_psql
 {
 	my $cmd = shift;
 	my $dbname = shift || 'postgres';
 
-	system_or_bail 'psql', '--quiet', '--no-psqlrc',
-	  '--dbname' => $node_primary->connstr($dbname),
-	  '--command' => $cmd;
+	$node_primary->safe_psql($dbname, $cmd);
 	return;
 }
 
@@ -80,9 +80,7 @@ sub standby_psql
 	my $cmd = shift;
 	my $dbname = shift || 'postgres';
 
-	system_or_bail 'psql', '--quiet', '--no-psqlrc',
-	  '--dbname' => $node_standby->connstr($dbname),
-	  '--command' => $cmd;
+	$node_standby->safe_psql($dbname, $cmd);
 	return;
 }
 
