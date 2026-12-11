@@ -29,28 +29,26 @@ $node_subscriber->start;
 
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab1 (a int PRIMARY KEY, b int)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab1 (a int PRIMARY KEY, b int);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE FUNCTION double(x int) RETURNS int IMMUTABLE LANGUAGE SQL AS 'select x * 2'"
-);
+	CREATE FUNCTION double(x int) RETURNS int IMMUTABLE LANGUAGE SQL AS 'select x * 2';
 
-# an index with a predicate that lends itself to constant expressions
-# evaluation
-$node_publisher->safe_psql('postgres',
-	"CREATE INDEX ON tab1 (b) WHERE a > double(1)");
+	-- an index with a predicate that lends itself to constant expressions
+	-- evaluation
+	CREATE INDEX ON tab1 (b) WHERE a > double(1);
+));
 
 # and the same setup on the subscriber
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab1 (a int PRIMARY KEY, b int)");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab1 (a int PRIMARY KEY, b int);
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE FUNCTION double(x int) RETURNS int IMMUTABLE LANGUAGE SQL AS 'select x * 2'"
-);
+	CREATE FUNCTION double(x int) RETURNS int IMMUTABLE LANGUAGE SQL AS 'select x * 2';
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX ON tab1 (b) WHERE a > double(1)");
+	CREATE INDEX ON tab1 (b) WHERE a > double(1);
+));
 
 $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION pub1 FOR ALL TABLES");
@@ -71,9 +69,12 @@ pass('index predicates do not cause crash');
 
 # We'll re-use these nodes below, so drop their replication state.
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION pub1");
-# Drop the tables too.
-$node_publisher->safe_psql('postgres', "DROP TABLE tab1");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION pub1;
+	-- Drop the tables too.
+	DROP TABLE tab1;
+));
 
 $node_publisher->stop('fast');
 $node_subscriber->stop('fast');
@@ -127,8 +128,11 @@ $node_twoways->start;
 for my $db (qw(d1 d2))
 {
 	$node_twoways->safe_psql('postgres', "CREATE DATABASE $db");
-	$node_twoways->safe_psql($db, "CREATE TABLE t (f int)");
-	$node_twoways->safe_psql($db, "CREATE TABLE t2 (f int)");
+	$node_twoways->safe_psql(
+		$db, q{
+		CREATE TABLE t (f int);
+		CREATE TABLE t2 (f int);
+	});
 }
 
 my $rows = 3000;
@@ -246,37 +250,28 @@ $node_publisher->start();
 $node_subscriber->rotate_logfile();
 $node_subscriber->start();
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_replidentity_index(a int not null, b int not null)");
-$node_publisher->safe_psql('postgres',
-	"CREATE UNIQUE INDEX idx_replidentity_index_a ON tab_replidentity_index(a)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE UNIQUE INDEX idx_replidentity_index_b ON tab_replidentity_index(b)"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab_replidentity_index(a int not null, b int not null);
+	CREATE UNIQUE INDEX idx_replidentity_index_a ON tab_replidentity_index(a);
+	CREATE UNIQUE INDEX idx_replidentity_index_b ON tab_replidentity_index(b);
 
-# use index idx_replidentity_index_a as REPLICA IDENTITY on publisher.
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_replidentity_index REPLICA IDENTITY USING INDEX idx_replidentity_index_a"
-);
+	-- use index idx_replidentity_index_a as REPLICA IDENTITY on publisher.
+	ALTER TABLE tab_replidentity_index REPLICA IDENTITY USING INDEX idx_replidentity_index_a;
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_replidentity_index VALUES(1, 1),(2, 2)");
+	INSERT INTO tab_replidentity_index VALUES(1, 1),(2, 2);
+));
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_replidentity_index(a int not null, b int not null)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE UNIQUE INDEX idx_replidentity_index_a ON tab_replidentity_index(a)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE UNIQUE INDEX idx_replidentity_index_b ON tab_replidentity_index(b)"
-);
-# use index idx_replidentity_index_b as REPLICA IDENTITY on subscriber because
-# it reflects the future scenario we are testing: changing REPLICA IDENTITY
-# INDEX.
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE tab_replidentity_index REPLICA IDENTITY USING INDEX idx_replidentity_index_b"
-);
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab_replidentity_index(a int not null, b int not null);
+	CREATE UNIQUE INDEX idx_replidentity_index_a ON tab_replidentity_index(a);
+	CREATE UNIQUE INDEX idx_replidentity_index_b ON tab_replidentity_index(b);
+	-- use index idx_replidentity_index_b as REPLICA IDENTITY on subscriber because
+	-- it reflects the future scenario we are testing: changing REPLICA IDENTITY
+	-- INDEX.
+	ALTER TABLE tab_replidentity_index REPLICA IDENTITY USING INDEX idx_replidentity_index_b;
+));
 
 $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 $node_publisher->safe_psql('postgres',
@@ -310,21 +305,30 @@ is( $node_subscriber->safe_psql(
 
 # Clean up
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub");
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub");
-$node_publisher->safe_psql('postgres', "DROP TABLE tab_replidentity_index");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub;
+	DROP TABLE tab_replidentity_index;
+));
 $node_subscriber->safe_psql('postgres', "DROP TABLE tab_replidentity_index");
 
 # Test schema invalidation by renaming the schema
 
 # Create tables on publisher
-$node_publisher->safe_psql('postgres', "CREATE SCHEMA sch1");
-$node_publisher->safe_psql('postgres', "CREATE TABLE sch1.t1 (c1 int)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE SCHEMA sch1;
+	CREATE TABLE sch1.t1 (c1 int);
+));
 
 # Create tables on subscriber
-$node_subscriber->safe_psql('postgres', "CREATE SCHEMA sch1");
-$node_subscriber->safe_psql('postgres', "CREATE TABLE sch1.t1 (c1 int)");
-$node_subscriber->safe_psql('postgres', "CREATE SCHEMA sch2");
-$node_subscriber->safe_psql('postgres', "CREATE TABLE sch2.t1 (c1 int)");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE SCHEMA sch1;
+	CREATE TABLE sch1.t1 (c1 int);
+	CREATE SCHEMA sch2;
+	CREATE TABLE sch2.t1 (c1 int);
+));
 
 # Setup logical replication that will cover t1 under both schema names
 $node_publisher->safe_psql('postgres',
@@ -665,11 +669,12 @@ ok( $stderr =~ qr/division by zero/,
 );
 
 # Clean up
-$node_publisher->safe_psql('postgres',
-	"SELECT pg_drop_replication_slot('upsert_slot')");
-$node_publisher->safe_psql('postgres',
-	"DROP PUBLICATION pub_rowfilter_error");
-$node_publisher->safe_psql('postgres', "DROP TABLE tab_upsert");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	SELECT pg_drop_replication_slot('upsert_slot');
+	DROP PUBLICATION pub_rowfilter_error;
+	DROP TABLE tab_upsert;
+));
 
 $node_publisher->stop('fast');
 
