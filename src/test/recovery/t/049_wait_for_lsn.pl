@@ -1421,7 +1421,7 @@ my $flush_wake_primary = PostgreSQL::Test::Cluster->new('flush_wake_primary');
 $flush_wake_primary->init(extra => ['--wal-segsize=1']);
 $flush_wake_primary->append_conf(
 	'postgresql.conf', qq[
-wal_buffers = 4
+wal_buffers = 32kB
 autovacuum = off
 checkpoint_timeout = '1h'
 max_wal_size = '1GB'
@@ -1507,7 +1507,7 @@ is( $flush_wake_primary->safe_psql(
 	'primary_flush waiter is registered before the implicit flush');
 
 # A 2MB nontransactional, non-flushing logical message assigns no XID and
-# dirties no relation buffers.  With four WAL buffers, it must recycle through
+# dirties no relation buffers.  With 32kB WAL buffers, it must recycle through
 # the target.  Keep its transaction open so implicit transaction completion
 # cannot call XLogSetAsyncXactLSN(); the xid-less rollback writes no WAL.
 $writer->query_safe('BEGIN');
