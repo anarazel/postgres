@@ -2865,6 +2865,69 @@ $stderr);
 	return 0;
 }
 
+# Like poll_query_until() with the default expected result, but polls within
+# a single psql session using \watch, rather than connecting for each attempt.
+# Establishing connections is expensive, particularly on Windows.
+#
+# If $preamble is given, it is run before polling, e.g. to set psql variables
+# referenced by $query.  Its output is returned as the second element.
+#
+# Returns 1 if $query returned true, 0 on timeout.  Returns undef if psql
+# failed, e.g. due to the server not being reachable, or if the node's psql is
+# too old.  The caller then needs to fall back to poll_query_until().
+sub _poll_in_session
+{
+	my ($self, $dbname, $query, $preamble) = @_;
+	my $start_marker = '__poll_in_session_start__';
+	my $end_marker = '__poll_in_session_end__';
+
+	# \watch's m[in_rows] option was added in 17
+	return (undef, undef) if $self->pg_version < 17;
+
+	local %ENV = $self->_get_env();
+
+	# The query needs to return a single row containing true, as with
+	# poll_query_until().  Each unsuccessful attempt outputs a line, the first
+	# successful one none, which ends \watch.  Count the unsuccessful
+	# attempts, rather than checking again afterwards, as the result may have
+	# changed by then.
+	$query =~ s/;\s*$//;
+	my $attempts = 10 * $PostgreSQL::Test::Utils::timeout_default;
+	my $script = ($preamble // '') . qq(
+\\echo $start_marker
+SELECT 'waiting' WHERE NOT (
+  SELECT count(*) = 1 AND coalesce(bool_and(done), false)
+  FROM ($query) AS q(done)) \\watch i=0.1 c=$attempts m=1
+\\echo $end_marker
+);
+
+	my $cmd = [
+		$self->installed_command('psql'), '--no-psqlrc',
+		'--no-align', '--tuples-only',
+		'--dbname' => $self->connstr($dbname)
+	];
+	my ($stdout, $stderr);
+	my $ok = IPC::Run::run $cmd,
+	  '<' => \$script,
+	  '>' => \$stdout,
+	  '2>' => \$stderr;
+
+	# A failing \watch query ends \watch without stopping psql, even with
+	# ON_ERROR_STOP, so check stderr too.
+	my ($output, $polled) = split /^$start_marker\r?\n/m, $stdout, 2;
+	if (   !$ok
+		|| $stderr ne ''
+		|| !defined($polled)
+		|| $polled !~ /^$end_marker\r?$/m)
+	{
+		diag "polling in a single session failed, falling back:\n$stderr";
+		return (undef, $output);
+	}
+
+	my $waiting = () = $polled =~ /^waiting\r?$/mg;
+	return ($waiting < $attempts ? 1 : 0, $output);
+}
+
 =pod
 
 =item $node->command_ok(...)
@@ -3419,8 +3482,9 @@ standby is unreachable, it falls back to polling.
 
 For 'sent' mode, when the standby is passed as a string (e.g., a
 subscription name), when the sparc64+ext4 bug is detected, or as a fallback
-from the above, the function polls pg_stat_replication on the upstream.
-The replication connection must be in a streaming state for this path.
+from the above, the function polls pg_stat_replication on the upstream,
+using a single connection if possible.  The replication connection must be in
+a streaming state for this path.
 
 Requires that the 'postgres' db exists and is accessible.
 
@@ -3447,28 +3511,22 @@ sub wait_for_catchup
 		$standby_node = $standby_name;
 		$standby_name = $standby_name->name;
 	}
-	if (!defined($target_lsn))
-	{
-		my $isrecovery =
-		  $self->safe_psql('postgres', "SELECT pg_is_in_recovery()");
-		chomp($isrecovery);
-		if ($isrecovery eq 't')
-		{
-			$target_lsn = $self->lsn('replay');
-		}
-		else
-		{
-			$target_lsn = $self->lsn('write');
-		}
-	}
-	print "Waiting for replication conn "
-	  . $standby_name . "'s "
-	  . $mode
-	  . "_lsn to pass "
-	  . $target_lsn . " on "
-	  . $self->name . "\n";
-	# Before release 12 walreceiver just set the application name to
-	# "walreceiver"
+
+	# The default target LSN, see above.
+	my $current_lsn =
+	  q[CASE WHEN pg_catalog.pg_is_in_recovery() ]
+	  . q[THEN pg_catalog.pg_last_wal_replay_lsn() ]
+	  . q[ELSE pg_catalog.pg_current_wal_lsn() END];
+	my $printed = 0;
+	my $print_waiting = sub {
+		return if $printed++;
+		print "Waiting for replication conn "
+		  . $standby_name . "'s "
+		  . $mode
+		  . "_lsn to pass "
+		  . $target_lsn . " on "
+		  . $self->name . "\n";
+	};
 
 	# Use WAIT FOR LSN on the standby when:
 	# - The standby was passed as a Cluster object (so we can connect to it)
@@ -3484,6 +3542,10 @@ sub wait_for_catchup
 		&& ($mode ne 'sent')
 		&& (!PostgreSQL::Test::Utils::has_wal_read_bug))
 	{
+		$target_lsn = $self->safe_psql('postgres', "SELECT $current_lsn")
+		  unless defined($target_lsn);
+		$print_waiting->();
+
 		# Map mode names to WAIT FOR LSN mode names
 		my %mode_map = (
 			'replay' => 'standby_replay',
@@ -3551,10 +3613,35 @@ $@);
 	# - When standby_name is a string (e.g., subscription name)
 	# - When the standby is no longer in recovery (was promoted)
 	# - When WAIT FOR LSN was interrupted (e.g., killed by a recovery conflict)
-	my $query = qq[SELECT '$target_lsn' <= ${mode}_lsn AND state = 'streaming'
+	#
+	# Before release 12 walreceiver just set the application name to
+	# "walreceiver".
+	#
+	# If possible, determine the target LSN and poll within the same session.
+	my $query = qq[SELECT :'target_lsn' <= ${mode}_lsn AND state = 'streaming'
          FROM pg_catalog.pg_stat_replication
          WHERE application_name IN ('$standby_name', 'walreceiver')];
-	if (!$self->poll_query_until('postgres', $query))
+	my $preamble =
+	  defined($target_lsn)
+	  ? "\\set target_lsn '$target_lsn'\n"
+	  : "SELECT $current_lsn AS target_lsn \\gset\n\\echo :target_lsn\n";
+	my ($caught_up, $output) =
+	  $self->_poll_in_session('postgres', $query, $preamble);
+
+	if (!defined($target_lsn))
+	{
+		($target_lsn) = split /\r?\n/, ($output // '');
+		$target_lsn = $self->safe_psql('postgres', "SELECT $current_lsn")
+		  unless defined($caught_up);
+	}
+	$print_waiting->();
+
+	if (!defined($caught_up))
+	{
+		$query =~ s/:'target_lsn'/'$target_lsn'/;
+		$caught_up = $self->poll_query_until('postgres', $query);
+	}
+	if (!$caught_up)
 	{
 		if (PostgreSQL::Test::Utils::has_wal_read_bug)
 		{
@@ -3683,7 +3770,10 @@ sub wait_for_subscription_sync
 	print "Waiting for all subscriptions in \"$name\" to synchronize data\n";
 	my $query =
 	  qq[SELECT count(1) = 0 FROM pg_subscription_rel WHERE srsubstate NOT IN ('r', 's');];
-	if (!$self->poll_query_until($dbname, $query))
+	my ($synced) = $self->_poll_in_session($dbname, $query);
+	$synced = $self->poll_query_until($dbname, $query)
+	  unless defined($synced);
+	if (!$synced)
 	{
 		# Fetch additional detail for debugging purposes
 		$query = qq[SELECT * FROM pg_subscription_rel];
