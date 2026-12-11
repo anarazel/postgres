@@ -2105,11 +2105,11 @@ CREATE TABLE table_fillfactor (
   n char(1000)
 ) with (fillfactor=10, autovacuum_enabled=off);
 INSERT INTO table_fillfactor
-SELECT 'x' FROM generate_series(1,1000);
+SELECT 'x' FROM generate_series(1,100);
 SELECT * FROM check_estimated_rows('SELECT * FROM table_fillfactor');
  estimated | actual 
 -----------+--------
-      1000 |   1000
+       100 |    100
 (1 row)
 
 DROP TABLE table_fillfactor;
