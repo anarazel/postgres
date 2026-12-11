@@ -5254,22 +5254,21 @@ GetFakeLSNForUnloggedRel(void)
  * The preferred setting for wal_buffers is about 3% of shared_buffers, with
  * a maximum of one XLOG segment (there is little reason to think that more
  * is helpful, at least so long as we force an fsync when switching log files)
- * and a minimum of 8 blocks (which was the default value prior to PostgreSQL
- * 9.1, when auto-tuning was added).
+ * and a minimum of 64kB (8 buffers of 8kB were the default prior to
+ * PostgreSQL 9.1, when auto-tuning was added).
  *
  * This should not be called until NBuffers has received its final value.
  */
 static int
 XLOGChooseNumBuffers(void)
 {
-	int			xbuffers;
+	uint64		xbytes;
 
-	xbuffers = NBuffers / 32;
-	if (xbuffers > (wal_segment_size / XLOG_BLCKSZ))
-		xbuffers = (wal_segment_size / XLOG_BLCKSZ);
-	if (xbuffers < 8)
-		xbuffers = 8;
-	return xbuffers;
+	xbytes = (uint64) NBuffers * BLCKSZ / 32;
+	xbytes = Min(xbytes, wal_segment_size);
+	xbytes = Max(xbytes, 64 * 1024);
+
+	return xbytes / XLOG_BLCKSZ;
 }
 
 /*
@@ -5278,6 +5277,8 @@ XLOGChooseNumBuffers(void)
 bool
 check_wal_buffers(int *newval, void **extra, GucSource source)
 {
+	int			minbuffers;
+
 	/*
 	 * -1 indicates a request for auto-tune.
 	 */
@@ -5295,14 +5296,15 @@ check_wal_buffers(int *newval, void **extra, GucSource source)
 	}
 
 	/*
-	 * We clamp manually-set values to at least 4 blocks.  Prior to PostgreSQL
-	 * 9.1, a minimum of 4 was enforced by guc.c, but since that is no longer
-	 * the case, we just silently treat such values as a request for the
-	 * minimum.  (We could throw an error instead, but that doesn't seem very
-	 * helpful.)
+	 * We clamp manually-set values to at least 32kB, and at least 4 blocks.
+	 * Prior to PostgreSQL 9.1, a minimum of 4 was enforced by guc.c, but
+	 * since that is no longer the case, we just silently treat such values as
+	 * a request for the minimum.  (We could throw an error instead, but that
+	 * doesn't seem very helpful.)
 	 */
-	if (*newval < 4)
-		*newval = 4;
+	minbuffers = Max(4, (32 * 1024) / XLOG_BLCKSZ);
+	if (*newval < minbuffers)
+		*newval = minbuffers;
 
 	return true;
 }
