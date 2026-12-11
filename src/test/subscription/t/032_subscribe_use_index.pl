@@ -26,23 +26,25 @@ my $result = '';
 #
 
 # create tables pub and sub
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int, y text)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int, y text)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX test_replica_id_full_idx ON test_replica_id_full(x,y)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int, y text);
+	ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL;
+));
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int, y text);
+	CREATE INDEX test_replica_id_full_idx ON test_replica_id_full(x,y);
+));
 
 # insert some initial data within the range 0-9 for x and y
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO test_replica_id_full SELECT (i%10), (i%10)::text FROM generate_series(0,10) i"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO test_replica_id_full SELECT (i%10), (i%10)::text FROM generate_series(0,10) i;
 
-# create pub/sub
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_rep_full FOR TABLE test_replica_id_full");
+	-- create pub/sub
+	CREATE PUBLICATION tap_pub_rep_full FOR TABLE test_replica_id_full;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub_rep_full CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_rep_full"
 );
@@ -51,12 +53,13 @@ $node_subscriber->safe_psql('postgres',
 $node_subscriber->wait_for_subscription_sync($node_publisher, $appname);
 
 # delete 2 rows
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM test_replica_id_full WHERE x IN (5, 6)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DELETE FROM test_replica_id_full WHERE x IN (5, 6);
 
-# update 2 rows
-$node_publisher->safe_psql('postgres',
-	"UPDATE test_replica_id_full SET x = 100, y = '200' WHERE x IN (1, 2)");
+	-- update 2 rows
+	UPDATE test_replica_id_full SET x = 100, y = '200' WHERE x IN (1, 2);
+));
 
 # wait until the index is used on the subscriber
 $node_publisher->wait_for_catchup($appname);
@@ -80,11 +83,17 @@ is($result, qq(0),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_rep_full");
-$node_publisher->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_rep_full");
-$node_subscriber->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 
 # Testcase end: Subscription can use index with multiple rows and columns
 # =============================================================================
@@ -93,44 +102,33 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE test_replica_id_full");
 # Testcase start: Subscription can use index on partitioned tables
 
 # create tables pub and sub
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE users_table_part(user_id bigint, value_1 int, value_2 int) PARTITION BY RANGE (value_1)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE users_table_part_0 PARTITION OF users_table_part FOR VALUES FROM (0) TO (10)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE users_table_part_1 PARTITION OF users_table_part FOR VALUES FROM (10) TO (20)"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE users_table_part(user_id bigint, value_1 int, value_2 int) PARTITION BY RANGE (value_1);
+	CREATE TABLE users_table_part_0 PARTITION OF users_table_part FOR VALUES FROM (0) TO (10);
+	CREATE TABLE users_table_part_1 PARTITION OF users_table_part FOR VALUES FROM (10) TO (20);
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE users_table_part REPLICA IDENTITY FULL");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE users_table_part_0 REPLICA IDENTITY FULL");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE users_table_part_1 REPLICA IDENTITY FULL");
+	ALTER TABLE users_table_part REPLICA IDENTITY FULL;
+	ALTER TABLE users_table_part_0 REPLICA IDENTITY FULL;
+	ALTER TABLE users_table_part_1 REPLICA IDENTITY FULL;
+));
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE users_table_part(user_id bigint, value_1 int, value_2 int) PARTITION BY RANGE (value_1)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE users_table_part_0 PARTITION OF users_table_part FOR VALUES FROM (0) TO (10)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE users_table_part_1 PARTITION OF users_table_part FOR VALUES FROM (10) TO (20)"
-);
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX users_table_part_idx ON users_table_part(user_id, value_1)"
-);
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE users_table_part(user_id bigint, value_1 int, value_2 int) PARTITION BY RANGE (value_1);
+	CREATE TABLE users_table_part_0 PARTITION OF users_table_part FOR VALUES FROM (0) TO (10);
+	CREATE TABLE users_table_part_1 PARTITION OF users_table_part FOR VALUES FROM (10) TO (20);
+	CREATE INDEX users_table_part_idx ON users_table_part(user_id, value_1);
+));
 
 # insert some initial data
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO users_table_part SELECT (i%100), (i%20), i FROM generate_series(0,100) i"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO users_table_part SELECT (i%100), (i%20), i FROM generate_series(0,100) i;
 
-# create pub/sub
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_rep_full FOR TABLE users_table_part");
+	-- create pub/sub
+	CREATE PUBLICATION tap_pub_rep_full FOR TABLE users_table_part;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub_rep_full CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_rep_full"
 );
@@ -139,14 +137,14 @@ $node_subscriber->safe_psql('postgres',
 $node_subscriber->wait_for_subscription_sync($node_publisher, $appname);
 
 # update rows, moving them to other partitions
-$node_publisher->safe_psql('postgres',
-	"UPDATE users_table_part SET value_1 = 0 WHERE user_id = 4");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	UPDATE users_table_part SET value_1 = 0 WHERE user_id = 4;
 
-# delete rows from different partitions
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM users_table_part WHERE user_id = 1 and value_1 = 1");
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM users_table_part WHERE user_id = 12 and value_1 = 12");
+	-- delete rows from different partitions
+	DELETE FROM users_table_part WHERE user_id = 1 and value_1 = 1;
+	DELETE FROM users_table_part WHERE user_id = 12 and value_1 = 12;
+));
 
 # wait until the index is used on the subscriber
 $node_publisher->wait_for_catchup($appname);
@@ -167,12 +165,18 @@ is($result, qq(99),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_rep_full");
-$node_publisher->safe_psql('postgres', "DROP TABLE users_table_part");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_rep_full;
+	DROP TABLE users_table_part;
+));
 
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_rep_full");
-$node_subscriber->safe_psql('postgres', "DROP TABLE users_table_part");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_rep_full;
+	DROP TABLE users_table_part;
+));
 
 # Testcase end: Subscription can use index on partitioned tables
 # =============================================================================
@@ -182,31 +186,30 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE users_table_part");
 # partial index
 
 # create tables pub and sub
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE people (firstname text, lastname text)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE people REPLICA IDENTITY FULL");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE people (firstname text, lastname text)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE people (firstname text, lastname text);
+	ALTER TABLE people REPLICA IDENTITY FULL;
+));
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE people (firstname text, lastname text);
 
-# index with only an expression
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX people_names_expr_only ON people ((firstname || ' ' || lastname))"
-);
+	-- index with only an expression
+	CREATE INDEX people_names_expr_only ON people ((firstname || ' ' || lastname));
 
-# partial index
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX people_names_partial ON people(firstname) WHERE (firstname = 'first_name_1')"
-);
+	-- partial index
+	CREATE INDEX people_names_partial ON people(firstname) WHERE (firstname = 'first_name_1');
+));
 
 # insert some initial data
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO people SELECT 'first_name_' || i::text, 'last_name_' || i::text FROM generate_series(0,200) i"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO people SELECT 'first_name_' || i::text, 'last_name_' || i::text FROM generate_series(0,200) i;
 
-# create pub/sub
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_rep_full FOR TABLE people");
+	-- create pub/sub
+	CREATE PUBLICATION tap_pub_rep_full FOR TABLE people;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub_rep_full CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_rep_full"
 );
@@ -215,12 +218,11 @@ $node_subscriber->safe_psql('postgres',
 $node_subscriber->wait_for_subscription_sync($node_publisher, $appname);
 
 # update 2 rows
-$node_publisher->safe_psql('postgres',
-	"UPDATE people SET firstname = 'no-name' WHERE firstname = 'first_name_1'"
-);
-$node_publisher->safe_psql('postgres',
-	"UPDATE people SET firstname = 'no-name' WHERE firstname = 'first_name_2' AND lastname = 'last_name_2'"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	UPDATE people SET firstname = 'no-name' WHERE firstname = 'first_name_1';
+	UPDATE people SET firstname = 'no-name' WHERE firstname = 'first_name_2' AND lastname = 'last_name_2';
+));
 
 # make sure none of the indexes is used on the subscriber
 $node_publisher->wait_for_catchup($appname);
@@ -231,11 +233,11 @@ is($result, qq(0),
 	'ensure subscriber tap_sub_rep_full updates two rows via seq. scan with index on expressions'
 );
 
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM people WHERE firstname = 'first_name_3'");
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM people WHERE firstname = 'first_name_4' AND lastname = 'last_name_4'"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DELETE FROM people WHERE firstname = 'first_name_3';
+	DELETE FROM people WHERE firstname = 'first_name_4' AND lastname = 'last_name_4';
+));
 
 # make sure the index is not used on the subscriber
 $node_publisher->wait_for_catchup($appname);
@@ -253,11 +255,17 @@ is($result, qq(199),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_rep_full");
-$node_publisher->safe_psql('postgres', "DROP TABLE people");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_rep_full;
+	DROP TABLE people;
+));
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_rep_full");
-$node_subscriber->safe_psql('postgres', "DROP TABLE people");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_rep_full;
+	DROP TABLE people;
+));
 
 # Testcase end: Subscription will not use indexes with only expressions or
 # partial index
@@ -267,24 +275,25 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE people");
 # Testcase start: Subscription can use index having expressions and columns
 
 # create tables pub and sub
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE people (firstname text, lastname text)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE people REPLICA IDENTITY FULL");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE people (firstname text, lastname text)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX people_names ON people (firstname, lastname, (firstname || ' ' || lastname))"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE people (firstname text, lastname text);
+	ALTER TABLE people REPLICA IDENTITY FULL;
+));
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE people (firstname text, lastname text);
+	CREATE INDEX people_names ON people (firstname, lastname, (firstname || ' ' || lastname));
+));
 
 # insert some initial data
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO people SELECT 'first_name_' || i::text, 'last_name_' || i::text FROM generate_series(0, 20) i"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO people SELECT 'first_name_' || i::text, 'last_name_' || i::text FROM generate_series(0, 20) i;
 
-# create pub/sub
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_rep_full FOR TABLE people");
+	-- create pub/sub
+	CREATE PUBLICATION tap_pub_rep_full FOR TABLE people;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub_rep_full CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_rep_full"
 );
@@ -293,13 +302,13 @@ $node_subscriber->safe_psql('postgres',
 $node_subscriber->wait_for_subscription_sync($node_publisher, $appname);
 
 # update 1 row
-$node_publisher->safe_psql('postgres',
-	"UPDATE people SET firstname = 'no-name' WHERE firstname = 'first_name_1'"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	UPDATE people SET firstname = 'no-name' WHERE firstname = 'first_name_1';
 
-# delete the updated row
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM people WHERE firstname = 'no-name'");
+	-- delete the updated row
+	DELETE FROM people WHERE firstname = 'no-name';
+));
 
 # wait until the index is used on the subscriber
 $node_publisher->wait_for_catchup($appname);
@@ -335,11 +344,17 @@ is($result, qq(0),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_rep_full");
-$node_publisher->safe_psql('postgres', "DROP TABLE people");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_rep_full;
+	DROP TABLE people;
+));
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_rep_full");
-$node_subscriber->safe_psql('postgres', "DROP TABLE people");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_rep_full;
+	DROP TABLE people;
+));
 
 # Testcase end: Subscription can use index having expressions and columns
 # =============================================================================
@@ -347,17 +362,19 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE people");
 # =============================================================================
 # Testcase start: Null values and missing column
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int);
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL");
+	ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL;
+));
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int, y int)");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int, y int);
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX test_replica_id_full_idx ON test_replica_id_full(x,y)");
+	CREATE INDEX test_replica_id_full_idx ON test_replica_id_full(x,y);
+));
 
 # create pub/sub
 $node_publisher->safe_psql('postgres',
@@ -371,10 +388,11 @@ $node_subscriber->safe_psql('postgres',
 $node_subscriber->wait_for_subscription_sync($node_publisher, $appname);
 
 # load some data, and update 2 tuples
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO test_replica_id_full VALUES (1), (2), (3)");
-$node_publisher->safe_psql('postgres',
-	"UPDATE test_replica_id_full SET x = x + 1 WHERE x = 1");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO test_replica_id_full VALUES (1), (2), (3);
+	UPDATE test_replica_id_full SET x = x + 1 WHERE x = 1;
+));
 
 # check if the index is used even when the index has NULL values
 $node_publisher->wait_for_catchup($appname);
@@ -397,12 +415,18 @@ is($result, qq(3),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_rep_full");
-$node_publisher->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_rep_full");
-$node_subscriber->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 
 # Testcase end: Null values And missing column
 # =============================================================================
@@ -417,24 +441,25 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE test_replica_id_full");
 #
 
 # create tables pub and sub
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int, y int)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int, y int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE UNIQUE INDEX test_replica_id_full_idxy ON test_replica_id_full(x,y)"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int, y int);
+	ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL;
+));
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int, y int);
+	CREATE UNIQUE INDEX test_replica_id_full_idxy ON test_replica_id_full(x,y);
+));
 
 # insert some initial data
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO test_replica_id_full SELECT i, i FROM generate_series(0,21) i"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO test_replica_id_full SELECT i, i FROM generate_series(0,21) i;
 
-# create pub/sub
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_rep_full FOR TABLE test_replica_id_full");
+	-- create pub/sub
+	CREATE PUBLICATION tap_pub_rep_full FOR TABLE test_replica_id_full;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub_rep_full CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_rep_full"
 );
@@ -468,11 +493,17 @@ is($result, qq(1),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_rep_full");
-$node_publisher->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_rep_full");
-$node_subscriber->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 
 # Testcase start: Subscription using a unique index when Pub/Sub has different
 # data
@@ -487,20 +518,22 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE test_replica_id_full");
 #
 
 # create tables pub and sub
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE test_invalid (x int, y int)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE test_invalid REPLICA IDENTITY FULL");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_invalid (x int, y int);
+	ALTER TABLE test_invalid REPLICA IDENTITY FULL;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE TABLE test_invalid (x int, y int)");
 
 # insert some initial data, including the row the index build trips over
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO test_invalid SELECT i, i FROM generate_series(1,10) i");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO test_invalid SELECT i, i FROM generate_series(1,10) i;
 
-# create pub/sub
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_invalid FOR TABLE test_invalid");
+	-- create pub/sub
+	CREATE PUBLICATION tap_pub_invalid FOR TABLE test_invalid;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub_invalid CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_invalid"
 );
@@ -528,11 +561,17 @@ is($result, qq(99),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_invalid");
-$node_publisher->safe_psql('postgres', "DROP TABLE test_invalid");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_invalid;
+	DROP TABLE test_invalid;
+));
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_invalid");
-$node_subscriber->safe_psql('postgres', "DROP TABLE test_invalid");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_invalid;
+	DROP TABLE test_invalid;
+));
 
 # Testcase end: Subscription does not use an invalid index
 # =============================================================================
@@ -542,24 +581,25 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE test_invalid");
 #
 
 # create tables on pub and sub
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int, y text)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE test_replica_id_full (x int, y text)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX test_replica_id_full_idx ON test_replica_id_full USING HASH (x)"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int, y text);
+	ALTER TABLE test_replica_id_full REPLICA IDENTITY FULL;
+));
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE test_replica_id_full (x int, y text);
+	CREATE INDEX test_replica_id_full_idx ON test_replica_id_full USING HASH (x);
+));
 
 # insert some initial data
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO test_replica_id_full SELECT i, (i%10)::text FROM generate_series(0,10) i"
-);
+$node_publisher->safe_psql(
+	'postgres', qq(
+	INSERT INTO test_replica_id_full SELECT i, (i%10)::text FROM generate_series(0,10) i;
 
-# create pub/sub
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_rep_full FOR TABLE test_replica_id_full");
+	-- create pub/sub
+	CREATE PUBLICATION tap_pub_rep_full FOR TABLE test_replica_id_full;
+));
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub_rep_full CONNECTION '$publisher_connstr application_name=$appname' PUBLICATION tap_pub_rep_full"
 );
@@ -568,12 +608,13 @@ $node_subscriber->safe_psql('postgres',
 $node_subscriber->wait_for_subscription_sync($node_publisher, $appname);
 
 # delete 2 rows
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM test_replica_id_full WHERE x IN (5, 6)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DELETE FROM test_replica_id_full WHERE x IN (5, 6);
 
-# update 2 rows
-$node_publisher->safe_psql('postgres',
-	"UPDATE test_replica_id_full SET x = 100, y = '200' WHERE x IN (1, 2)");
+	-- update 2 rows
+	UPDATE test_replica_id_full SET x = 100, y = '200' WHERE x IN (1, 2);
+));
 
 # wait until the index is used on the subscriber
 $node_publisher->wait_for_catchup($appname);
@@ -597,11 +638,17 @@ is($result, qq(0),
 	'ensure subscriber has the correct data at the end of the test');
 
 # cleanup pub
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_rep_full");
-$node_publisher->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION tap_pub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 # cleanup sub
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_rep_full");
-$node_subscriber->safe_psql('postgres', "DROP TABLE test_replica_id_full");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION tap_sub_rep_full;
+	DROP TABLE test_replica_id_full;
+));
 
 # Testcase end: Subscription can use hash index
 # =============================================================================
@@ -719,14 +766,18 @@ SKIP:
 	is($result, qq(123), 'replication resumes');
 
 	# cleanup pub
-	$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_dropri");
-	$node_publisher->safe_psql('postgres', "DROP TABLE test_dropri");
+	$node_publisher->safe_psql(
+		'postgres', qq(
+		DROP PUBLICATION tap_pub_dropri;
+		DROP TABLE test_dropri;
+	));
 	# cleanup sub
-	$node_subscriber->safe_psql('postgres',
-		"DROP SUBSCRIPTION tap_sub_dropri");
-	$node_subscriber->safe_psql('postgres', "DROP TABLE test_dropri");
-	$node_subscriber->safe_psql('postgres',
-		"DROP EXTENSION injection_points");
+	$node_subscriber->safe_psql(
+		'postgres', qq(
+		DROP SUBSCRIPTION tap_sub_dropri;
+		DROP TABLE test_dropri;
+		DROP EXTENSION injection_points;
+	));
 }
 
 # Testcase end: Subscription keeps using an index that concurrent DDL has
