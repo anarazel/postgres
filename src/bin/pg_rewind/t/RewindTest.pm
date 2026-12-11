@@ -35,6 +35,7 @@ use strict;
 use warnings FATAL => 'all';
 
 use Carp;
+use Config;
 use Exporter 'import';
 use File::Copy;
 use File::Path qw(rmtree);
@@ -309,9 +310,19 @@ sub run_pg_rewind
 		# segments from the old primary to the archives.  These
 		# will be used by pg_rewind.
 		rmtree($node_primary->archive_dir);
-		PostgreSQL::Test::RecursiveCopy::copypath(
-			$node_primary->data_dir . "/pg_wal",
-			$node_primary->archive_dir);
+		if ($Config{osname} eq 'darwin')
+		{
+			# Clone the files, unlike GNU cp, macOS cp doesn't do so by
+			# default.
+			system_or_bail(qw(cp -c -RPp), $node_primary->data_dir . "/pg_wal",
+				$node_primary->archive_dir);
+		}
+		else
+		{
+			PostgreSQL::Test::RecursiveCopy::copypath(
+				$node_primary->data_dir . "/pg_wal",
+				$node_primary->archive_dir);
+		}
 
 		# Fast way to remove entire directory content
 		rmtree($node_primary->data_dir . "/pg_wal");

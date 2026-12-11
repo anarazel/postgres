@@ -918,10 +918,21 @@ Use B<backup> if you want to back up a running server.
 sub backup_fs_cold
 {
 	my ($self, $backup_name) = @_;
+	my $backup_path = $self->backup_dir . '/' . $backup_name;
+
+	if ($Config{osname} eq 'darwin')
+	{
+		# Clone the files, unlike GNU cp, macOS cp doesn't do so by default.
+		PostgreSQL::Test::Utils::system_or_bail(qw(cp -c -RPp),
+			$self->data_dir, $backup_path);
+		rmtree("$backup_path/log");
+		unlink("$backup_path/postmaster.pid");
+		return;
+	}
 
 	PostgreSQL::Test::RecursiveCopy::copypath(
 		$self->data_dir,
-		$self->backup_dir . '/' . $backup_name,
+		$backup_path,
 		filterfn => sub {
 			my $src = shift;
 			return ($src ne 'log' and $src ne 'postmaster.pid');
@@ -1515,10 +1526,11 @@ sub enable_restoring
 	# first. Paths also need to be double-quoted to prevent failures where
 	# the path contains spaces.
 	$path =~ s{\\}{\\\\}g if ($PostgreSQL::Test::Utils::windows_os);
+	# Unlike GNU cp, macOS cp doesn't clone files by default.
 	my $copy_command =
-	  $PostgreSQL::Test::Utils::windows_os
-	  ? qq{copy "$path\\\\%f" "%p"}
-	  : qq{cp "$path/%f" "%p"};
+	    $PostgreSQL::Test::Utils::windows_os ? qq{copy "$path\\\\%f" "%p"}
+	  : $Config{osname} eq 'darwin' ? qq{cp -c "$path/%f" "%p"}
+	  :                               qq{cp "$path/%f" "%p"};
 
 	$self->append_conf(
 		$self->_recovery_file, qq(
@@ -1585,10 +1597,11 @@ sub enable_archiving
 	# first. Paths also need to be double-quoted to prevent failures where
 	# the path contains spaces.
 	$path =~ s{\\}{\\\\}g if ($PostgreSQL::Test::Utils::windows_os);
+	# Unlike GNU cp, macOS cp doesn't clone files by default.
 	my $copy_command =
-	  $PostgreSQL::Test::Utils::windows_os
-	  ? qq{copy "%p" "$path\\\\%f"}
-	  : qq{cp "%p" "$path/%f"};
+	    $PostgreSQL::Test::Utils::windows_os ? qq{copy "%p" "$path\\\\%f"}
+	  : $Config{osname} eq 'darwin' ? qq{cp -c "%p" "$path/%f"}
+	  :                               qq{cp "%p" "$path/%f"};
 
 	# Enable archive_mode and archive_command on node
 	$self->append_conf(
