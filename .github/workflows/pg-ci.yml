@@ -824,6 +824,9 @@ jobs:
       CXXFLAGS: -O2 -ggdb
       PG_TEST_PG_UPGRADE_MODE: --clone
       PG_TEST_PG_COMBINEBACKUP_MODE: --clone
+      # TESTING: APFS is copy-on-write, so neither zero-filling nor recycling
+      # WAL segments should be needed
+      PG_TEST_SERVER_POSTGRES_OPTS: wal_init_zero=off wal_recycle=off
 
     steps:
       - *nix_sysinfo_step
