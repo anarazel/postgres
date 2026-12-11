@@ -15,10 +15,13 @@ use Test::More;
 my $node = PostgreSQL::Test::Cluster->new('main');
 $node->init();
 
-# Set up our desired configuration.
+# Set up our desired configuration.  Commit asynchronously, as in
+# pg_upgrade's 002_pg_upgrade.pl, to avoid rewriting partially filled WAL
+# pages at every commit.
 $node->append_conf('postgresql.conf', <<EOM);
 shared_preload_libraries='test_plan_advice'
 wal_level=replica
+synchronous_commit=off
 pg_plan_advice.always_explain_supplied_advice=false
 pg_plan_advice.feedback_warnings=true
 EOM
