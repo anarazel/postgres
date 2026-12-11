@@ -276,10 +276,16 @@ sub query
 	my $banner = "background_psql: QUERY_SEPARATOR $query_cnt:";
 	my $banner_match = qr/$banner\r?\n/;
 	$self->{stdin} .= "$query\n;\n\\echo '$banner'\n\\warn '$banner'\n";
-	$self->{run}->pump()
-	  until ($self->{stdout} =~ /$banner_match/
-		  && $self->{stderr} =~ /$banner_match/)
-	  || $self->{timeout}->is_expired;
+
+	# pump() dies if psql exits, e.g. after an error with ON_ERROR_STOP.
+	# Report what psql printed, it likely explains why.
+	eval {
+		$self->{run}->pump()
+		  until ($self->{stdout} =~ /$banner_match/
+			  && $self->{stderr} =~ /$banner_match/)
+		  || $self->{timeout}->is_expired;
+		1;
+	} or die "psql query $query_cnt failed: $@psql stderr:\n$self->{stderr}";
 
 	note "results query $query_cnt:\n",
 	  explain {
