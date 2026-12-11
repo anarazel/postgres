@@ -829,6 +829,12 @@ jobs:
       - *nix_sysinfo_step
       - *checkout_step
 
+      # TESTING: see whether Spotlight indexing affects the runtime.
+      - name: Disable Spotlight
+        run: |
+          sudo mdutil -a -i off
+          mdutil -s /System/Volumes/Data
+
       # The resource monitor needs psutil.  Install it into the runner's own
       # python, to start monitoring before installing the dependencies.
       - &pip_install_psutil_step
