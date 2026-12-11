@@ -33,10 +33,16 @@ static XLogRecPtr lastFlushPosition = InvalidXLogRecPtr;
 
 static bool still_sending = true;	/* feedback still needs to be sent? */
 
+#ifdef WIN32
+/* event associated with the connection's socket, see ReceiveXlogStream() */
+static WSAEVENT net_event = WSA_INVALID_EVENT;
+#endif
+
 static PGresult *HandleCopyStream(PGconn *conn, StreamCtl *stream,
 								  XLogRecPtr *stoppos);
-static int	CopyStreamPoll(PGconn *conn, long timeout_ms, pgsocket stop_socket);
-static int	CopyStreamReceive(PGconn *conn, long timeout, pgsocket stop_socket,
+static bool ReceiveXlogStreamInternal(PGconn *conn, StreamCtl *stream);
+static int	CopyStreamPoll(PGconn *conn, long timeout_ms, StreamCtl *stream);
+static int	CopyStreamReceive(PGconn *conn, long timeout, StreamCtl *stream,
 							  char **buffer);
 static bool ProcessKeepaliveMsg(PGconn *conn, StreamCtl *stream, char *copybuf,
 								int len, XLogRecPtr blockpos, TimestampTz *last_status);
@@ -431,6 +437,8 @@ CheckServerVersionForStreaming(PGconn *conn)
  * If stream_stop() checks for external input, stop_socket should be set to
  * the FD it checks.  This will allow such input to be detected promptly
  * rather than after standby_message_timeout (which might be indefinite).
+ * As select() on Windows does not support pipes, stop_event can be set
+ * instead, to an event that is set when there is input.
  * Note that signals will interrupt waits for input as well, but that is
  * race-y since a signal received while busy won't interrupt the wait.
  *
@@ -452,6 +460,46 @@ CheckServerVersionForStreaming(PGconn *conn)
  */
 bool
 ReceiveXlogStream(PGconn *conn, StreamCtl *stream)
+{
+#ifdef WIN32
+	bool		result;
+
+	/*
+	 * On Windows, CopyStreamPoll() waits for an event associated with the
+	 * connection's socket, so that it can also wait for stop_event.  Create
+	 * it once for the whole stream, as associating a socket with a new event
+	 * forgets about already reported network events, including FD_CLOSE.
+	 */
+	net_event = WSACreateEvent();
+	if (net_event == WSA_INVALID_EVENT)
+	{
+		pg_log_error("could not create event: error code %d",
+					 WSAGetLastError());
+		return false;
+	}
+	if (WSAEventSelect(PQsocket(conn), net_event, FD_READ | FD_CLOSE) != 0)
+	{
+		pg_log_error("could not associate event with socket: error code %d",
+					 WSAGetLastError());
+		WSACloseEvent(net_event);
+		net_event = WSA_INVALID_EVENT;
+		return false;
+	}
+
+	result = ReceiveXlogStreamInternal(conn, stream);
+
+	WSAEventSelect(PQsocket(conn), NULL, 0);
+	WSACloseEvent(net_event);
+	net_event = WSA_INVALID_EVENT;
+
+	return result;
+#else
+	return ReceiveXlogStreamInternal(conn, stream);
+#endif
+}
+
+static bool
+ReceiveXlogStreamInternal(PGconn *conn, StreamCtl *stream)
 {
 	PQExpBuffer query;
 	PGresult   *res;
@@ -824,7 +872,7 @@ HandleCopyStream(PGconn *conn, StreamCtl *stream,
 		PQfreemem(copybuf);
 		copybuf = NULL;
 
-		r = CopyStreamReceive(conn, sleeptime, stream->stop_socket, &copybuf);
+		r = CopyStreamReceive(conn, sleeptime, stream, &copybuf);
 		while (r != 0)
 		{
 			if (r == -1)
@@ -873,7 +921,7 @@ HandleCopyStream(PGconn *conn, StreamCtl *stream,
 			 * Process the received data, and any subsequent data we can read
 			 * without blocking.
 			 */
-			r = CopyStreamReceive(conn, 0, stream->stop_socket, &copybuf);
+			r = CopyStreamReceive(conn, 0, stream, &copybuf);
 		}
 	}
 
@@ -884,15 +932,18 @@ error:
 
 /*
  * Wait until we can read a CopyData message,
- * or timeout, or occurrence of a signal or input on the stop_socket.
+ * or timeout, or occurrence of a signal or input on the stop_socket
+ * (or stop_event on Windows).
  * (timeout_ms < 0 means wait indefinitely; 0 means don't wait.)
  *
  * Returns 1 if data has become available for reading, 0 if timed out
  * or interrupted by signal or stop_socket input, and -1 on an error.
  */
 static int
-CopyStreamPoll(PGconn *conn, long timeout_ms, pgsocket stop_socket)
+CopyStreamPoll(PGconn *conn, long timeout_ms, StreamCtl *stream)
 {
+#ifndef WIN32
+	pgsocket	stop_socket = stream->stop_socket;
 	int			ret;
 	fd_set		input_mask;
 	int			connsocket;
@@ -938,6 +989,44 @@ CopyStreamPoll(PGconn *conn, long timeout_ms, pgsocket stop_socket)
 		return 1;				/* Got input on connection socket */
 
 	return 0;					/* Got timeout or input on stop_socket */
+#else
+	HANDLE		events[2];
+	int			nevents = 0;
+	DWORD		rc;
+
+	Assert(stream->stop_socket == PGINVALID_SOCKET);
+
+	events[nevents++] = net_event;
+	if (stream->stop_event != NULL)
+		events[nevents++] = stream->stop_event;
+
+	rc = WaitForMultipleObjects(nevents, events, FALSE,
+								timeout_ms < 0 ? INFINITE : (DWORD) timeout_ms);
+
+	if (rc == WAIT_OBJECT_0)
+	{
+		WSANETWORKEVENTS netevents;
+
+		/*
+		 * Reset the event, otherwise later waits would return immediately.
+		 * Once libpq has read the available data, the event will be set again
+		 * when more arrives.
+		 */
+		if (WSAEnumNetworkEvents(PQsocket(conn), net_event, &netevents) != 0)
+		{
+			pg_log_error("%s() failed: error code %d", "WSAEnumNetworkEvents",
+						 WSAGetLastError());
+			return -1;
+		}
+		return 1;				/* Got input on connection socket */
+	}
+	if (rc == WAIT_TIMEOUT || rc == WAIT_OBJECT_0 + 1)
+		return 0;				/* Got timeout or stop_event was set */
+
+	pg_log_error("%s() failed: error code %lu", "WaitForMultipleObjects",
+				 GetLastError());
+	return -1;
+#endif
 }
 
 /*
@@ -953,7 +1042,7 @@ CopyStreamPoll(PGconn *conn, long timeout_ms, pgsocket stop_socket)
  * -1 on error. -2 if the server ended the COPY.
  */
 static int
-CopyStreamReceive(PGconn *conn, long timeout, pgsocket stop_socket,
+CopyStreamReceive(PGconn *conn, long timeout, StreamCtl *stream,
 				  char **buffer)
 {
 	char	   *copybuf = NULL;
@@ -973,7 +1062,7 @@ CopyStreamReceive(PGconn *conn, long timeout, pgsocket stop_socket,
 		 * the specified timeout, so that we can ping the server.  Also stop
 		 * waiting if input appears on stop_socket.
 		 */
-		ret = CopyStreamPoll(conn, timeout, stop_socket);
+		ret = CopyStreamPoll(conn, timeout, stream);
 		if (ret <= 0)
 			return ret;
 
