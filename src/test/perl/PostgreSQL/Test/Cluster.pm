@@ -3557,7 +3557,7 @@ sub wait_for_event
 
 =pod
 
-=item $node->wait_for_catchup(standby_name, mode, target_lsn)
+=item $node->wait_for_catchup(standby_name, mode, target_lsn, %params)
 
 Wait until the standby identified by standby_name has reached the specified
 or default target_lsn for the given 'mode'.  By default the replay_lsn
@@ -3594,13 +3594,32 @@ a streaming state for this path.
 
 Requires that the 'postgres' db exists and is accessible.
 
+To avoid connecting to the nodes, sessions opened by the caller with
+background_psql() may be passed:
+
+=over
+
+=item session => B<$session>
+
+A session on this node, used to determine the default target_lsn and to poll
+pg_stat_replication.
+
+=item standby_session => B<$session>
+
+A session on the standby, used for WAIT FOR LSN.  If the session is
+interrupted, it is not usable afterwards.
+
+=back
+
 This is not a test. It croak()s on failure.
 
 =cut
 
 sub wait_for_catchup
 {
-	my ($self, $standby_name, $mode, $target_lsn) = @_;
+	my ($self, $standby_name, $mode, $target_lsn, %params) = @_;
+	my $session = $params{session};
+	my $standby_session = $params{standby_session};
 	$mode = defined($mode) ? $mode : 'replay';
 	my %valid_modes =
 	  ('sent' => 1, 'write' => 1, 'flush' => 1, 'replay' => 1);
@@ -3617,6 +3636,8 @@ sub wait_for_catchup
 		$standby_node = $standby_name;
 		$standby_name = $standby_name->name;
 	}
+	croak 'standby_session requires the standby to be passed as a node'
+	  if defined($standby_session) && !defined($standby_node);
 
 	# The default target LSN, see above.
 	my $current_lsn =
@@ -3648,7 +3669,10 @@ sub wait_for_catchup
 		&& ($mode ne 'sent')
 		&& (!PostgreSQL::Test::Utils::has_wal_read_bug))
 	{
-		$target_lsn = $self->safe_psql('postgres', "SELECT $current_lsn")
+		$target_lsn =
+		  defined($session)
+		  ? $session->query("SELECT $current_lsn", verbose => 0)
+		  : $self->safe_psql('postgres', "SELECT $current_lsn")
 		  unless defined($target_lsn);
 		$print_waiting->();
 
@@ -3670,10 +3694,18 @@ sub wait_for_catchup
 		my $output;
 		local $@;
 		my $wait_succeeded = eval {
-			$output = $standby_node->safe_psql('postgres', $wait_query);
+			$output =
+			  defined($standby_session)
+			  ? $standby_session->query($wait_query, verbose => 0)
+			  : $standby_node->safe_psql('postgres', $wait_query);
 			chomp($output);
 			1;
 		};
+		my $wait_error = $@;
+
+		# A failing query ends the session's psql, the error is in its stderr.
+		$wait_error .= $standby_session->{stderr}
+		  if (!$wait_succeeded && defined($standby_session));
 
 		if ($wait_succeeded && $output eq 'success')
 		{
@@ -3703,14 +3735,14 @@ ${details});
 		# message "conflict with recovery" which is reliable because the
 		# test suite runs with LC_MESSAGES=C.  Other errors should fail
 		# immediately rather than being masked by a silent fallback.
-		elsif ($@ =~ /conflict with recovery/i)
+		elsif ($wait_error =~ /conflict with recovery/i)
 		{
 			diag qq(WAIT FOR LSN interrupted, falling back to polling:
-$@);
+$wait_error);
 		}
 		else
 		{
-			croak "WAIT FOR LSN failed: $@";
+			croak "WAIT FOR LSN failed: $wait_error";
 		}
 	}
 
@@ -3727,25 +3759,41 @@ $@);
 	my $query = qq[SELECT :'target_lsn' <= ${mode}_lsn AND state = 'streaming'
          FROM pg_catalog.pg_stat_replication
          WHERE application_name IN ('$standby_name', 'walreceiver')];
-	my $preamble =
-	  defined($target_lsn)
-	  ? "\\set target_lsn '$target_lsn'\n"
-	  : "SELECT $current_lsn AS target_lsn \\gset\n\\echo :target_lsn\n";
-	my ($caught_up, $output) =
-	  $self->_poll_in_session('postgres', $query, $preamble);
+	my $caught_up;
 
-	if (!defined($target_lsn))
+	if (defined($session))
 	{
-		($target_lsn) = split /\r?\n/, ($output // '');
-		$target_lsn = $self->safe_psql('postgres', "SELECT $current_lsn")
-		  unless defined($caught_up);
-	}
-	$print_waiting->();
+		$target_lsn =
+		  $session->query("SELECT $current_lsn", verbose => 0)
+		  unless defined($target_lsn);
+		$print_waiting->();
 
-	if (!defined($caught_up))
-	{
 		$query =~ s/:'target_lsn'/'$target_lsn'/;
-		$caught_up = $self->poll_query_until('postgres', $query);
+		$caught_up = $session->poll_query_until($query);
+	}
+	else
+	{
+		my $preamble =
+		  defined($target_lsn)
+		  ? "\\set target_lsn '$target_lsn'\n"
+		  : "SELECT $current_lsn AS target_lsn \\gset\n\\echo :target_lsn\n";
+		my $output;
+		($caught_up, $output) =
+		  $self->_poll_in_session('postgres', $query, $preamble);
+
+		if (!defined($target_lsn))
+		{
+			($target_lsn) = split /\r?\n/, ($output // '');
+			$target_lsn = $self->safe_psql('postgres', "SELECT $current_lsn")
+			  unless defined($caught_up);
+		}
+		$print_waiting->();
+
+		if (!defined($caught_up))
+		{
+			$query =~ s/:'target_lsn'/'$target_lsn'/;
+			$caught_up = $self->poll_query_until('postgres', $query);
+		}
 	}
 	if (!$caught_up)
 	{
@@ -3775,12 +3823,15 @@ ${details});
 
 =pod
 
-=item $node->wait_for_replay_catchup($standby_name [, $base_node ])
+=item $node->wait_for_replay_catchup($standby_name [, $base_node, %params ])
 
 Wait for the replication connection with application_name I<$standby_name>
 until its B<replay> replication column in pg_stat_replication in I<$node>
 equals or passes the I<$base_node>'s B<replay_lsn>. If I<$base_node> is
 omitted, the LSN to wait for is obtained from I<$node>.
+
+The B<session> and B<standby_session> parameters are as for wait_for_catchup.
+If I<$base_node> is omitted, B<session> is also used to obtain the LSN.
 
 The replication connection must be in a streaming state.
 
@@ -3792,10 +3843,21 @@ This is not a test. It croak()s on failure.
 
 sub wait_for_replay_catchup
 {
-	my ($self, $standby_name, $node) = @_;
-	$node = defined($node) ? $node : $self;
+	my ($self, $standby_name, $node, %params) = @_;
+	my $lsn;
 
-	$self->wait_for_catchup($standby_name, 'replay', $node->lsn('flush'));
+	if (!defined($node) && defined($params{session}))
+	{
+		$lsn = $params{session}
+		  ->query('SELECT pg_catalog.pg_current_wal_flush_lsn()', verbose => 0);
+	}
+	else
+	{
+		$node = defined($node) ? $node : $self;
+		$lsn = $node->lsn('flush');
+	}
+
+	$self->wait_for_catchup($standby_name, 'replay', $lsn, %params);
 }
 
 =item $node->wait_for_slot_catchup(slot_name, mode, target_lsn)
@@ -3848,7 +3910,7 @@ ${details});
 
 =pod
 
-=item $node->wait_for_subscription_sync(publisher, subname, dbname)
+=item $node->wait_for_subscription_sync(publisher, subname, dbname, %params)
 
 Wait for all tables in pg_subscription_rel to complete the initial
 synchronization (i.e to be either in 'syncdone' or 'ready' state).
@@ -3861,13 +3923,18 @@ creating a new subscription.
 If there is no active replication connection from this peer, wait until
 poll_query_until timeout.
 
+To avoid connecting to the nodes, sessions opened by the caller with
+background_psql() may be passed: B<session> on this node, connected to
+I<dbname>, and B<publisher_session> on the publisher, which is passed to
+wait_for_catchup() as its B<session>.
+
 This is not a test. It croak()s on failure.
 
 =cut
 
 sub wait_for_subscription_sync
 {
-	my ($self, $publisher, $subname, $dbname) = @_;
+	my ($self, $publisher, $subname, $dbname, %params) = @_;
 	my $name = $self->name;
 
 	$dbname = defined($dbname) ? $dbname : 'postgres';
@@ -3876,9 +3943,17 @@ sub wait_for_subscription_sync
 	note("Waiting for all subscriptions in \"$name\" to synchronize data");
 	my $query =
 	  qq[SELECT count(1) = 0 FROM pg_subscription_rel WHERE srsubstate NOT IN ('r', 's');];
-	my ($synced) = $self->_poll_in_session($dbname, $query);
-	$synced = $self->poll_query_until($dbname, $query)
-	  unless defined($synced);
+	my $synced;
+	if (defined($params{session}))
+	{
+		$synced = $params{session}->poll_query_until($query);
+	}
+	else
+	{
+		($synced) = $self->_poll_in_session($dbname, $query);
+		$synced = $self->poll_query_until($dbname, $query)
+		  unless defined($synced);
+	}
 	if (!$synced)
 	{
 		# Fetch additional detail for debugging purposes
@@ -3893,7 +3968,8 @@ ${details});
 	if (defined($publisher))
 	{
 		croak 'subscription name must be specified' unless defined($subname);
-		$publisher->wait_for_catchup($subname);
+		$publisher->wait_for_catchup($subname, undef, undef,
+			session => $params{publisher_session});
 	}
 
 	note("done");
