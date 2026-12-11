@@ -32,49 +32,39 @@ sub create_tables()
 {
 	# create tables on publisher
 
-	$node_publisher->safe_psql('postgres',
-		"CREATE TABLE temporal_no_key (id int4range, valid_at daterange, a text)"
-	);
-
-	$node_publisher->safe_psql('postgres',
-		"CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))"
-	);
-
-	$node_publisher->safe_psql('postgres',
-		"CREATE TABLE temporal_unique (id int4range, valid_at daterange, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS))"
-	);
+	$node_publisher->safe_psql(
+		'postgres', qq(
+		CREATE TABLE temporal_no_key (id int4range, valid_at daterange, a text);
+		CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS));
+		CREATE TABLE temporal_unique (id int4range, valid_at daterange, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS));
+	));
 
 	# create tables on subscriber
 
-	$node_subscriber->safe_psql('postgres',
-		"CREATE TABLE temporal_no_key (id int4range, valid_at daterange, a text)"
-	);
-
-	$node_subscriber->safe_psql('postgres',
-		"CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))"
-	);
-
-	$node_subscriber->safe_psql('postgres',
-		"CREATE TABLE temporal_unique (id int4range, valid_at daterange, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS))"
-	);
+	$node_subscriber->safe_psql(
+		'postgres', qq(
+		CREATE TABLE temporal_no_key (id int4range, valid_at daterange, a text);
+		CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS));
+		CREATE TABLE temporal_unique (id int4range, valid_at daterange, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS));
+	));
 }
 
 sub drop_everything()
 {
-	$node_publisher->safe_psql('postgres',
-		"DROP TABLE IF EXISTS temporal_no_key");
-	$node_publisher->safe_psql('postgres',
-		"DROP TABLE IF EXISTS temporal_pk");
-	$node_publisher->safe_psql('postgres',
-		"DROP TABLE IF EXISTS temporal_unique");
-	$node_publisher->safe_psql('postgres', "DROP PUBLICATION pub1");
-	$node_subscriber->safe_psql('postgres',
-		"DROP TABLE IF EXISTS temporal_no_key");
-	$node_subscriber->safe_psql('postgres',
-		"DROP TABLE IF EXISTS temporal_pk");
-	$node_subscriber->safe_psql('postgres',
-		"DROP TABLE IF EXISTS temporal_unique");
-	$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
+	$node_publisher->safe_psql(
+		'postgres', qq(
+		DROP TABLE IF EXISTS temporal_no_key;
+		DROP TABLE IF EXISTS temporal_pk;
+		DROP TABLE IF EXISTS temporal_unique;
+		DROP PUBLICATION pub1;
+	));
+	$node_subscriber->safe_psql(
+		'postgres', qq(
+		DROP TABLE IF EXISTS temporal_no_key;
+		DROP TABLE IF EXISTS temporal_pk;
+		DROP TABLE IF EXISTS temporal_unique;
+		DROP SUBSCRIPTION sub1;
+	));
 }
 
 # #################################
@@ -86,20 +76,16 @@ create_tables();
 # sync initial data:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_no_key (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
-$node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_pk (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
-$node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_unique (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
+	'postgres', qq{
+	INSERT INTO temporal_no_key (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
+	INSERT INTO temporal_pk (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
+	INSERT INTO temporal_unique (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub1 FOR ALL TABLES");
+	CREATE PUBLICATION pub1 FOR ALL TABLES;
+});
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
 );
@@ -157,17 +143,16 @@ is( $result, qq{[1,2)|[2000-01-01,2010-01-01)|a
 # replicate with a primary key:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_pk (id, valid_at, a)
+	'postgres', qq{
+	INSERT INTO temporal_pk (id, valid_at, a)
    VALUES ('[2,3)', '[2000-01-01,2010-01-01)', 'a'),
           ('[3,4)', '[2000-01-01,2010-01-01)', 'a'),
-          ('[4,5)', '[2000-01-01,2010-01-01)', 'a')");
+          ('[4,5)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE temporal_pk SET a = 'b' WHERE id = '[2,3)'");
+	UPDATE temporal_pk SET a = 'b' WHERE id = '[2,3)';
 
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM temporal_pk WHERE id = '[3,4)'");
+	DELETE FROM temporal_pk WHERE id = '[3,4)';
+});
 
 $node_publisher->wait_for_catchup('sub1');
 
@@ -220,41 +205,37 @@ drop_everything();
 
 create_tables();
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_no_key REPLICA IDENTITY FULL");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	ALTER TABLE temporal_no_key REPLICA IDENTITY FULL;
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_pk REPLICA IDENTITY FULL");
+	ALTER TABLE temporal_pk REPLICA IDENTITY FULL;
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_unique REPLICA IDENTITY FULL");
+	ALTER TABLE temporal_unique REPLICA IDENTITY FULL;
+));
 
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_no_key REPLICA IDENTITY FULL");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	ALTER TABLE temporal_no_key REPLICA IDENTITY FULL;
 
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_pk REPLICA IDENTITY FULL");
+	ALTER TABLE temporal_pk REPLICA IDENTITY FULL;
 
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_unique REPLICA IDENTITY FULL");
+	ALTER TABLE temporal_unique REPLICA IDENTITY FULL;
+));
 
 # sync initial data:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_no_key (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
-$node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_pk (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
-$node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_unique (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
+	'postgres', qq{
+	INSERT INTO temporal_no_key (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
+	INSERT INTO temporal_pk (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
+	INSERT INTO temporal_unique (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub1 FOR ALL TABLES");
+	CREATE PUBLICATION pub1 FOR ALL TABLES;
+});
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
 );
@@ -279,17 +260,16 @@ is( $result,
 # replicate with no key:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_no_key (id, valid_at, a)
+	'postgres', qq{
+	INSERT INTO temporal_no_key (id, valid_at, a)
    VALUES ('[2,3)', '[2000-01-01,2010-01-01)', 'a'),
           ('[3,4)', '[2000-01-01,2010-01-01)', 'a'),
-          ('[4,5)', '[2000-01-01,2010-01-01)', 'a')");
+          ('[4,5)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE temporal_no_key SET a = 'b' WHERE id = '[2,3)'");
+	UPDATE temporal_no_key SET a = 'b' WHERE id = '[2,3)';
 
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM temporal_no_key WHERE id = '[3,4)'");
+	DELETE FROM temporal_no_key WHERE id = '[3,4)';
+});
 
 $node_publisher->wait_for_catchup('sub1');
 
@@ -302,17 +282,16 @@ is( $result, qq{[1,2)|[2000-01-01,2010-01-01)|a
 # replicate with a primary key:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_pk (id, valid_at, a)
+	'postgres', qq{
+	INSERT INTO temporal_pk (id, valid_at, a)
    VALUES ('[2,3)', '[2000-01-01,2010-01-01)', 'a'),
           ('[3,4)', '[2000-01-01,2010-01-01)', 'a'),
-          ('[4,5)', '[2000-01-01,2010-01-01)', 'a')");
+          ('[4,5)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE temporal_pk SET a = 'b' WHERE id = '[2,3)'");
+	UPDATE temporal_pk SET a = 'b' WHERE id = '[2,3)';
 
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM temporal_pk WHERE id = '[3,4)'");
+	DELETE FROM temporal_pk WHERE id = '[3,4)';
+});
 
 $node_publisher->wait_for_catchup('sub1');
 
@@ -325,17 +304,16 @@ is( $result, qq{[1,2)|[2000-01-01,2010-01-01)|a
 # replicate with a unique key:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_unique (id, valid_at, a)
+	'postgres', qq{
+	INSERT INTO temporal_unique (id, valid_at, a)
    VALUES ('[2,3)', '[2000-01-01,2010-01-01)', 'a'),
           ('[3,4)', '[2000-01-01,2010-01-01)', 'a'),
-          ('[4,5)', '[2000-01-01,2010-01-01)', 'a')");
+          ('[4,5)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE temporal_unique SET a = 'b' WHERE id = '[2,3)'");
+	UPDATE temporal_unique SET a = 'b' WHERE id = '[2,3)';
 
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM temporal_unique WHERE id = '[3,4)'");
+	DELETE FROM temporal_unique WHERE id = '[3,4)';
+});
 
 $node_publisher->wait_for_catchup('sub1');
 
@@ -356,47 +334,37 @@ drop_everything();
 
 # create tables on publisher
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))"
-);
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_pk REPLICA IDENTITY USING INDEX temporal_pk_pkey");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS));
+	ALTER TABLE temporal_pk REPLICA IDENTITY USING INDEX temporal_pk_pkey;
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE temporal_unique (id int4range NOT NULL, valid_at daterange NOT NULL, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS))"
-);
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_unique REPLICA IDENTITY USING INDEX temporal_unique_id_valid_at_key"
-);
+	CREATE TABLE temporal_unique (id int4range NOT NULL, valid_at daterange NOT NULL, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS));
+	ALTER TABLE temporal_unique REPLICA IDENTITY USING INDEX temporal_unique_id_valid_at_key;
+));
 
 # create tables on subscriber
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))"
-);
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_pk REPLICA IDENTITY USING INDEX temporal_pk_pkey");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE TABLE temporal_pk (id int4range, valid_at daterange, a text, PRIMARY KEY (id, valid_at WITHOUT OVERLAPS));
+	ALTER TABLE temporal_pk REPLICA IDENTITY USING INDEX temporal_pk_pkey;
 
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE temporal_unique (id int4range NOT NULL, valid_at daterange NOT NULL, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS))"
-);
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_unique REPLICA IDENTITY USING INDEX temporal_unique_id_valid_at_key"
-);
+	CREATE TABLE temporal_unique (id int4range NOT NULL, valid_at daterange NOT NULL, a text, UNIQUE (id, valid_at WITHOUT OVERLAPS));
+	ALTER TABLE temporal_unique REPLICA IDENTITY USING INDEX temporal_unique_id_valid_at_key;
+));
 
 # sync initial data:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_pk (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
-$node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_unique (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
+	'postgres', qq{
+	INSERT INTO temporal_pk (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
+	INSERT INTO temporal_unique (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub1 FOR ALL TABLES");
+	CREATE PUBLICATION pub1 FOR ALL TABLES;
+});
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
 );
@@ -417,17 +385,16 @@ is( $result,
 # replicate with a primary key:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_pk (id, valid_at, a)
+	'postgres', qq{
+	INSERT INTO temporal_pk (id, valid_at, a)
    VALUES ('[2,3)', '[2000-01-01,2010-01-01)', 'a'),
           ('[3,4)', '[2000-01-01,2010-01-01)', 'a'),
-          ('[4,5)', '[2000-01-01,2010-01-01)', 'a')");
+          ('[4,5)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE temporal_pk SET a = 'b' WHERE id = '[2,3)'");
+	UPDATE temporal_pk SET a = 'b' WHERE id = '[2,3)';
 
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM temporal_pk WHERE id = '[3,4)'");
+	DELETE FROM temporal_pk WHERE id = '[3,4)';
+});
 
 $node_publisher->wait_for_catchup('sub1');
 
@@ -440,17 +407,16 @@ is( $result, qq{[1,2)|[2000-01-01,2010-01-01)|a
 # replicate with a unique key:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_unique (id, valid_at, a)
+	'postgres', qq{
+	INSERT INTO temporal_unique (id, valid_at, a)
    VALUES ('[2,3)', '[2000-01-01,2010-01-01)', 'a'),
           ('[3,4)', '[2000-01-01,2010-01-01)', 'a'),
-          ('[4,5)', '[2000-01-01,2010-01-01)', 'a')");
+          ('[4,5)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"UPDATE temporal_unique SET a = 'b' WHERE id = '[2,3)'");
+	UPDATE temporal_unique SET a = 'b' WHERE id = '[2,3)';
 
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM temporal_unique WHERE id = '[3,4)'");
+	DELETE FROM temporal_unique WHERE id = '[3,4)';
+});
 
 $node_publisher->wait_for_catchup('sub1');
 
@@ -471,41 +437,37 @@ drop_everything();
 
 create_tables();
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_no_key REPLICA IDENTITY NOTHING");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	ALTER TABLE temporal_no_key REPLICA IDENTITY NOTHING;
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_pk REPLICA IDENTITY NOTHING");
+	ALTER TABLE temporal_pk REPLICA IDENTITY NOTHING;
 
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE temporal_unique REPLICA IDENTITY NOTHING");
+	ALTER TABLE temporal_unique REPLICA IDENTITY NOTHING;
+));
 
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_no_key REPLICA IDENTITY NOTHING");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	ALTER TABLE temporal_no_key REPLICA IDENTITY NOTHING;
 
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_pk REPLICA IDENTITY NOTHING");
+	ALTER TABLE temporal_pk REPLICA IDENTITY NOTHING;
 
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE temporal_unique REPLICA IDENTITY NOTHING");
+	ALTER TABLE temporal_unique REPLICA IDENTITY NOTHING;
+));
 
 # sync initial data:
 
 $node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_no_key (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
-$node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_pk (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
-$node_publisher->safe_psql(
-	'postgres',
-	"INSERT INTO temporal_unique (id, valid_at, a)
-   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a')");
+	'postgres', qq{
+	INSERT INTO temporal_no_key (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
+	INSERT INTO temporal_pk (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
+	INSERT INTO temporal_unique (id, valid_at, a)
+   VALUES ('[1,2)', '[2000-01-01,2010-01-01)', 'a');
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub1 FOR ALL TABLES");
+	CREATE PUBLICATION pub1 FOR ALL TABLES;
+});
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
 );
