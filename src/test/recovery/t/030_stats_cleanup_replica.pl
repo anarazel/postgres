@@ -126,26 +126,28 @@ sub populate_standby_stats
 	my ($connect_db, $schema) = @_;
 
 	# create objects on primary
-	$node_primary->safe_psql($connect_db,
-		"CREATE TABLE $schema.drop_tab_test1 AS SELECT generate_series(1,100) AS a"
-	);
-	$node_primary->safe_psql($connect_db,
-		"CREATE FUNCTION $schema.drop_func_test1() RETURNS VOID AS 'select 2;' LANGUAGE SQL IMMUTABLE"
-	);
+	$node_primary->safe_psql(
+		$connect_db, qq[
+		CREATE TABLE $schema.drop_tab_test1 AS SELECT generate_series(1,100) AS a;
+		CREATE FUNCTION $schema.drop_func_test1() RETURNS VOID AS 'select 2;' LANGUAGE SQL IMMUTABLE;
+	]);
 	$node_primary->wait_for_replay_catchup($node_standby);
 
 	# collect object oids
-	my $dboid = $node_standby->safe_psql($connect_db,
-		"SELECT oid FROM pg_database WHERE datname = '$connect_db'");
-	my $tableoid = $node_standby->safe_psql($connect_db,
-		"SELECT '$schema.drop_tab_test1'::regclass::oid");
-	my $funcoid = $node_standby->safe_psql($connect_db,
-		"SELECT '$schema.drop_func_test1()'::regprocedure::oid");
+	my ($dboid, $tableoid, $funcoid) = split(
+		/\|/,
+		$node_standby->safe_psql(
+			$connect_db,
+			"SELECT oid, '$schema.drop_tab_test1'::regclass::oid,
+					'$schema.drop_func_test1()'::regprocedure::oid
+			   FROM pg_database WHERE datname = '$connect_db'"));
 
 	# generate stats on standby
-	$node_standby->safe_psql($connect_db,
-		"SELECT * FROM $schema.drop_tab_test1");
-	$node_standby->safe_psql($connect_db, "SELECT $schema.drop_func_test1()");
+	$node_standby->safe_psql(
+		$connect_db, qq[
+		SELECT * FROM $schema.drop_tab_test1;
+		SELECT $schema.drop_func_test1();
+	]);
 
 	return ($dboid, $tableoid, $funcoid);
 }
@@ -154,20 +156,18 @@ sub drop_function_by_oid
 {
 	my ($connect_db, $funcoid) = @_;
 
-	# Get function name from returned oid
-	my $func_name = $node_primary->safe_psql($connect_db,
-		"SELECT '$funcoid'::regprocedure");
-	$node_primary->safe_psql($connect_db, "DROP FUNCTION $func_name");
+	# Drop the function, getting its name from the oid
+	$node_primary->safe_psql($connect_db,
+		"SELECT 'DROP FUNCTION ' || '$funcoid'::regprocedure \\gexec");
 }
 
 sub drop_table_by_oid
 {
 	my ($connect_db, $tableoid) = @_;
 
-	# Get table name from returned oid
-	my $table_name =
-	  $node_primary->safe_psql($connect_db, "SELECT '$tableoid'::regclass");
-	$node_primary->safe_psql($connect_db, "DROP TABLE $table_name");
+	# Drop the table, getting its name from the oid
+	$node_primary->safe_psql($connect_db,
+		"SELECT 'DROP TABLE ' || '$tableoid'::regclass \\gexec");
 }
 
 sub test_standby_func_tab_stats_status
@@ -178,10 +178,12 @@ sub test_standby_func_tab_stats_status
 	my %expected = (rel => $present, func => $present);
 	my %stats;
 
-	$stats{rel} = $node_standby->safe_psql($connect_db,
-		"SELECT pg_stat_have_stats('relation', $dboid, $tableoid)");
-	$stats{func} = $node_standby->safe_psql($connect_db,
-		"SELECT pg_stat_have_stats('function', $dboid, $funcoid)");
+	($stats{rel}, $stats{func}) = split(
+		/\|/,
+		$node_standby->safe_psql(
+			$connect_db,
+			"SELECT pg_stat_have_stats('relation', $dboid, $tableoid),
+					pg_stat_have_stats('function', $dboid, $funcoid)"));
 
 	is_deeply(\%stats, \%expected, "$sect: standby stats as expected");
 
