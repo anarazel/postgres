@@ -842,6 +842,17 @@ jobs:
         run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} -m pip install --disable-pip-version-check ${{ case(runner.os == 'macOS', '--break-system-packages', '') }} psutil
       - *resmon_start_step
 
+      # TESTING: record CPU time and disk I/O per process, to see how much
+      # Spotlight does during the job.
+      - name: Start powermetrics
+        id: powermetrics
+        background: true
+        continue-on-error: true
+        run: |
+          mkdir -p ci-summary
+          echo "Spotlight index at start: $(sudo du -sk /System/Volumes/Data/.Spotlight-V100 | cut -f1) KB" > ci-summary/spotlight.txt
+          sudo powermetrics --samplers tasks --show-process-io -i 10000 -f plist -o "$RUNNER_TEMP/powermetrics.plist"
+
       - name: Setup core files
         run: |
           mkdir -p $HOME/cores
@@ -944,6 +955,20 @@ jobs:
           # default is 256, pretty low
           ADDITIONAL_SETUP: ulimit -n 1024
         run: *meson_test_world_cmd
+
+      - name: Stop powermetrics
+        if: ${{ always() }}
+        continue-on-error: true
+        run: sudo pkill -INT -x powermetrics
+      - wait: powermetrics
+      - name: Summarize powermetrics
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          echo "Spotlight index at end: $(sudo du -sk /System/Volumes/Data/.Spotlight-V100 | cut -f1) KB" >> ci-summary/spotlight.txt
+          cat ci-summary/spotlight.txt
+          python3 src/tools/ci/powermetrics_summary.py "$RUNNER_TEMP/powermetrics.plist" | tee ci-summary/powermetrics-summary.txt
 
       - *resmon_stop_step
       - wait: resmon
