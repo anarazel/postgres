@@ -67,12 +67,15 @@ $node_publisher->wait_for_catchup('sub1');
 
 pass('index predicates do not cause crash');
 
-# We'll re-use these nodes below, so drop their replication state.
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
+# We'll re-use these nodes below, so drop their replication state and tables.
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION sub1;
+	DROP TABLE tab1;
+));
 $node_publisher->safe_psql(
 	'postgres', qq(
 	DROP PUBLICATION pub1;
-	-- Drop the tables too.
 	DROP TABLE tab1;
 ));
 
@@ -158,22 +161,12 @@ is($node_twoways->safe_psql('d2', "SELECT count(f) FROM t2"),
 
 # Verify table data is synced with cascaded replication setup. This is mainly
 # to test whether the data written by tablesync worker gets replicated.
-my $node_pub = PostgreSQL::Test::Cluster->new('testpublisher1');
-$node_pub->init(allows_streaming => 'logical');
-$node_pub->start;
-
-my $node_pub_sub = PostgreSQL::Test::Cluster->new('testpublisher_subscriber');
-$node_pub_sub->init(allows_streaming => 'logical');
-$node_pub_sub->start;
-
-my $node_sub = PostgreSQL::Test::Cluster->new('testsubscriber1');
-$node_sub->init;
-$node_sub->start;
+# The publisher, twoways and subscriber nodes serve as N1, N2 and N3 below.
 
 # Create the tables in all nodes.
-$node_pub->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
-$node_pub_sub->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
-$node_sub->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
+$node_publisher->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
+$node_twoways->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
+$node_subscriber->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
 
 # Create a cascaded replication setup like:
 # N1 - Create publication testpub1.
@@ -183,47 +176,43 @@ $node_sub->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
 #
 # Note that subscription on N3 needs to be created before subscription on N2 to
 # test whether the data written by tablesync worker of N2 gets replicated.
-$node_pub->safe_psql('postgres',
+$node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION testpub1 FOR TABLE tab1");
 
-$node_pub_sub->safe_psql('postgres',
+$node_twoways->safe_psql('postgres',
 	"CREATE PUBLICATION testpub2 FOR TABLE tab1");
 
-my $publisher1_connstr = $node_pub->connstr . ' dbname=postgres';
-my $publisher2_connstr = $node_pub_sub->connstr . ' dbname=postgres';
+my $publisher1_connstr = $node_publisher->connstr . ' dbname=postgres';
+my $publisher2_connstr = $node_twoways->connstr . ' dbname=postgres';
 
-$node_sub->safe_psql('postgres',
+$node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION testsub2 CONNECTION '$publisher2_connstr' PUBLICATION testpub2"
 );
 
-$node_pub_sub->safe_psql('postgres',
+$node_twoways->safe_psql('postgres',
 	"CREATE SUBSCRIPTION testsub1 CONNECTION '$publisher1_connstr' PUBLICATION testpub1"
 );
 
-$node_pub->safe_psql('postgres',
+$node_publisher->safe_psql('postgres',
 	"INSERT INTO tab1 values(generate_series(1,10))");
 
 # Verify that the data is cascaded from testpub1 to testsub1 and further from
 # testpub2 (which had testsub1) to testsub2.
-$node_pub->wait_for_catchup('testsub1');
-$node_pub_sub->wait_for_catchup('testsub2');
+$node_publisher->wait_for_catchup('testsub1');
+$node_twoways->wait_for_catchup('testsub2');
 
 # Drop subscriptions as we don't need them anymore
-$node_pub_sub->safe_psql('postgres', "DROP SUBSCRIPTION testsub1");
-$node_sub->safe_psql('postgres', "DROP SUBSCRIPTION testsub2");
+$node_twoways->safe_psql('postgres', "DROP SUBSCRIPTION testsub1");
+$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION testsub2");
 
 # Drop publications as we don't need them anymore
-$node_pub->safe_psql('postgres', "DROP PUBLICATION testpub1");
-$node_pub_sub->safe_psql('postgres', "DROP PUBLICATION testpub2");
+$node_publisher->safe_psql('postgres', "DROP PUBLICATION testpub1");
+$node_twoways->safe_psql('postgres', "DROP PUBLICATION testpub2");
 
 # Clean up the tables on both publisher and subscriber as we don't need them
-$node_pub->safe_psql('postgres', "DROP TABLE tab1");
-$node_pub_sub->safe_psql('postgres', "DROP TABLE tab1");
-$node_sub->safe_psql('postgres', "DROP TABLE tab1");
-
-$node_pub->stop('fast');
-$node_pub_sub->stop('fast');
-$node_sub->stop('fast');
+$node_publisher->safe_psql('postgres', "DROP TABLE tab1");
+$node_twoways->safe_psql('postgres', "DROP TABLE tab1");
+$node_subscriber->safe_psql('postgres', "DROP TABLE tab1");
 
 # https://postgr.es/m/OS0PR01MB61133CA11630DAE45BC6AD95FB939%40OS0PR01MB6113.jpnprd01.prod.outlook.com
 
