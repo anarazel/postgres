@@ -64,10 +64,11 @@ sub drop_logical_slots
 	my $active_slot = $slot_prefix . 'activeslot';
 	my $inactive_slot = $slot_prefix . 'inactiveslot';
 
-	$node_standby->psql('postgres',
-		qq[SELECT pg_drop_replication_slot('$inactive_slot')]);
-	$node_standby->psql('postgres',
-		qq[SELECT pg_drop_replication_slot('$active_slot')]);
+	$node_standby->psql(
+		'postgres', qq[
+		SELECT pg_drop_replication_slot('$inactive_slot');
+		SELECT pg_drop_replication_slot('$active_slot');
+	]);
 }
 
 # Acquire one of the standby logical slots created by create_logical_slots().
@@ -180,19 +181,19 @@ sub check_slots_conflict_reason
 	my $active_slot = $slot_prefix . 'activeslot';
 	my $inactive_slot = $slot_prefix . 'inactiveslot';
 
-	$res = $node_standby->safe_psql(
-		'postgres', qq(
-			 select invalidation_reason from pg_replication_slots where slot_name = '$active_slot' and conflicting;)
-	);
+	my ($active_res, $inactive_res) = split(
+		/\|/,
+		$node_standby->safe_psql(
+			'postgres', qq(
+			 select (select invalidation_reason from pg_replication_slots where slot_name = '$active_slot' and conflicting),
+					(select invalidation_reason from pg_replication_slots where slot_name = '$inactive_slot' and conflicting);)
+		),
+		-1);
 
-	is($res, "$reason", "$active_slot reason for conflict is $reason");
+	is($active_res, "$reason", "$active_slot reason for conflict is $reason");
 
-	$res = $node_standby->safe_psql(
-		'postgres', qq(
-			 select invalidation_reason from pg_replication_slots where slot_name = '$inactive_slot' and conflicting;)
-	);
-
-	is($res, "$reason", "$inactive_slot reason for conflict is $reason");
+	is($inactive_res, "$reason",
+		"$inactive_slot reason for conflict is $reason");
 }
 
 # Drop the slots, re-create them, change hot_standby_feedback,
@@ -258,13 +259,14 @@ sub wait_until_vacuum_can_remove
 	my ($vac_option, $sql, $to_vac) = @_;
 
 	# Note that from this point the checkpointer and bgwriter will skip writing
-	# xl_running_xacts record.
-	$node_primary->safe_psql('testdb',
-		"SELECT injection_points_attach('skip-log-running-xacts', 'error');");
-
-	# Get the current xid horizon,
-	my $xid_horizon = $node_primary->safe_psql('testdb',
-		qq[select pg_snapshot_xmin(pg_current_snapshot());]);
+	# xl_running_xacts record.  Get the current xid horizon.
+	my (undef, $xid_horizon) = split(
+		/\n/,
+		$node_primary->safe_psql(
+			'testdb', qq[
+		SELECT injection_points_attach('skip-log-running-xacts', 'error');
+		select pg_snapshot_xmin(pg_current_snapshot());
+	]));
 
 	# Launch our sql.
 	$node_primary->safe_psql('testdb', qq[$sql]);
@@ -811,18 +813,19 @@ reactive_slots_change_hfs_and_wait_for_xmins('no_conflict_', 'pruning_', 0,
 # it is generated between the last two updates, then the catalog_xmin of the
 # active slot could be updated, and hence, the conflict won't occur. See
 # comments atop wait_until_vacuum_can_remove.
-$node_primary->safe_psql('testdb',
-	"SELECT injection_points_attach('skip-log-running-xacts', 'error');");
-
-# This should trigger the conflict
-$node_primary->safe_psql('testdb',
-	qq[CREATE TABLE prun(id integer, s char(2000)) WITH (fillfactor = 75, user_catalog_table = true);]
-);
-$node_primary->safe_psql('testdb', qq[INSERT INTO prun VALUES (1, 'A');]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'B';]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'C';]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'D';]);
-$node_primary->safe_psql('testdb', qq[UPDATE prun SET s = 'E';]);
+#
+# The rest should trigger the conflict.  Each statement runs in a transaction
+# of its own.
+$node_primary->safe_psql(
+	'testdb', qq[
+	SELECT injection_points_attach('skip-log-running-xacts', 'error');
+	CREATE TABLE prun(id integer, s char(2000)) WITH (fillfactor = 75, user_catalog_table = true);
+	INSERT INTO prun VALUES (1, 'A');
+	UPDATE prun SET s = 'B';
+	UPDATE prun SET s = 'C';
+	UPDATE prun SET s = 'D';
+	UPDATE prun SET s = 'E';
+]);
 
 $node_primary->wait_for_replay_catchup($node_standby);
 
