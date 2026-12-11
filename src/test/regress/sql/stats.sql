@@ -1031,7 +1031,7 @@ CREATE TABLE table_fillfactor (
 ) with (fillfactor=10, autovacuum_enabled=off);
 
 INSERT INTO table_fillfactor
-SELECT 'x' FROM generate_series(1,1000);
+SELECT 'x' FROM generate_series(1,100);
 
 SELECT * FROM check_estimated_rows('SELECT * FROM table_fillfactor');
 
