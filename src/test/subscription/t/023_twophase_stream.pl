@@ -29,6 +29,10 @@ sub test_streaming
 
 	my $offset = 0;
 
+	# Run the statements and the waits for catchup in one session per node.
+	my $pub_session = $node_publisher->background_psql('postgres');
+	my $sub_session = $node_subscriber->background_psql('postgres');
+
 	###############################
 	# Test 2PC PREPARE / COMMIT PREPARED.
 	# 1. Data is streamed as a 2PC transaction.
@@ -42,37 +46,37 @@ sub test_streaming
 
 	# check that 2PC gets replicated to subscriber
 	# Insert, update and delete some rows.
-	$node_publisher->safe_psql(
-		'postgres', q{
+	$pub_session->query(
+		q{
 		BEGIN;
 		INSERT INTO test_tab SELECT i, sha256(i::text::bytea) FROM generate_series(3, 5) s(i);
 		UPDATE test_tab SET b = sha256(b) WHERE mod(a,2) = 0;
 		DELETE FROM test_tab WHERE mod(a,3) = 0;
 		PREPARE TRANSACTION 'test_prepared_tab';});
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	check_parallel_log($node_subscriber, $offset, $is_parallel, 'PREPARE');
 
 	# check that transaction is in prepared state on subscriber
-	my $result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	my $result =
+	  $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(1), 'transaction is prepared on subscriber');
 
 	# 2PC transaction gets committed
-	$node_publisher->safe_psql('postgres',
-		"COMMIT PREPARED 'test_prepared_tab';");
+	$pub_session->query("COMMIT PREPARED 'test_prepared_tab';");
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	# check that transaction is committed on subscriber
-	$result = $node_subscriber->safe_psql('postgres',
+	$result = $sub_session->query(
 		"SELECT count(*), count(c), count(d = 999) FROM test_tab");
 	is($result, qq(4|4|4),
 		'Rows inserted by 2PC have committed on subscriber, and extra columns contain local defaults'
 	);
-	$result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(0), 'transaction is committed on subscriber');
 
 	###############################
@@ -85,45 +89,43 @@ sub test_streaming
 	###############################
 
 	# First, delete the data except for 2 rows (will be replicated)
-	$node_publisher->safe_psql('postgres',
-		"DELETE FROM test_tab WHERE a > 2;");
+	$pub_session->query("DELETE FROM test_tab WHERE a > 2;");
 
 	# Check the subscriber log from now on.
 	$offset = -s $node_subscriber->logfile;
 
 	# Then insert, update and delete some rows.
-	$node_publisher->safe_psql(
-		'postgres', q{
+	$pub_session->query(
+		q{
 		BEGIN;
 		INSERT INTO test_tab SELECT i, sha256(i::text::bytea) FROM generate_series(3, 5) s(i);
 		UPDATE test_tab SET b = sha256(b) WHERE mod(a,2) = 0;
 		DELETE FROM test_tab WHERE mod(a,3) = 0;
 		PREPARE TRANSACTION 'test_prepared_tab';});
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	check_parallel_log($node_subscriber, $offset, $is_parallel, 'PREPARE');
 
 	# check that transaction is in prepared state on subscriber
-	$result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(1), 'transaction is prepared on subscriber');
 
 	# 2PC transaction gets aborted
-	$node_publisher->safe_psql('postgres',
-		"ROLLBACK PREPARED 'test_prepared_tab';");
+	$pub_session->query("ROLLBACK PREPARED 'test_prepared_tab';");
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	# check that transaction is aborted on subscriber
-	$result = $node_subscriber->safe_psql('postgres',
+	$result = $sub_session->query(
 		"SELECT count(*), count(c), count(d = 999) FROM test_tab");
 	is($result, qq(2|2|2),
 		'Rows inserted by 2PC are rolled back, leaving only the original 2 rows'
 	);
 
-	$result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(0), 'transaction is aborted on subscriber');
 
 	###############################
@@ -139,31 +141,35 @@ sub test_streaming
 	# Check the subscriber log from now on.
 	$offset = -s $node_subscriber->logfile;
 
-	$node_publisher->safe_psql(
-		'postgres', q{
+	$pub_session->query(
+		q{
 		BEGIN;
 		INSERT INTO test_tab SELECT i, sha256(i::text::bytea) FROM generate_series(3, 5) s(i);
 		UPDATE test_tab SET b = sha256(b) WHERE mod(a,2) = 0;
 		DELETE FROM test_tab WHERE mod(a,3) = 0;
 		PREPARE TRANSACTION 'test_prepared_tab';});
 
+	$pub_session->quit;
+	$sub_session->quit;
 	$node_subscriber->stop('immediate');
 	$node_publisher->stop('immediate');
 
 	$node_publisher->start;
 	$node_subscriber->start;
+	$pub_session = $node_publisher->background_psql('postgres');
+	$sub_session = $node_subscriber->background_psql('postgres');
 
 	# We don't try to check the log for parallel option here as the subscriber
 	# may have stopped after finishing the prepare and before logging the
 	# appropriate message.
 
 	# commit post the restart
-	$node_publisher->safe_psql('postgres',
-		"COMMIT PREPARED 'test_prepared_tab';");
-	$node_publisher->wait_for_catchup($appname);
+	$pub_session->query("COMMIT PREPARED 'test_prepared_tab';");
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	# check inserts are visible
-	$result = $node_subscriber->safe_psql('postgres',
+	$result = $sub_session->query(
 		"SELECT count(*), count(c), count(d = 999) FROM test_tab");
 	is($result, qq(4|4|4),
 		'Rows inserted by 2PC have committed on subscriber, and extra columns contain local defaults'
@@ -181,50 +187,47 @@ sub test_streaming
 	###############################
 
 	# First, delete the data except for 2 rows (will be replicated)
-	$node_publisher->safe_psql('postgres',
-		"DELETE FROM test_tab WHERE a > 2;");
+	$pub_session->query("DELETE FROM test_tab WHERE a > 2;");
 
 	# Check the subscriber log from now on.
 	$offset = -s $node_subscriber->logfile;
 
 	# Then insert, update and delete some rows.
-	$node_publisher->safe_psql(
-		'postgres', q{
+	$pub_session->query(
+		q{
 		BEGIN;
 		INSERT INTO test_tab SELECT i, sha256(i::text::bytea) FROM generate_series(3, 5) s(i);
 		UPDATE test_tab SET b = sha256(b) WHERE mod(a,2) = 0;
 		DELETE FROM test_tab WHERE mod(a,3) = 0;
 		PREPARE TRANSACTION 'test_prepared_tab';});
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	check_parallel_log($node_subscriber, $offset, $is_parallel, 'PREPARE');
 
 	# check that transaction is in prepared state on subscriber
-	$result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(1), 'transaction is prepared on subscriber');
 
 	# Insert a different record (now we are outside of the 2PC transaction)
 	# Note: the 2PC transaction still holds row locks so make sure this insert is for a separate primary key
-	$node_publisher->safe_psql('postgres',
-		"INSERT INTO test_tab VALUES (99999, 'foobar')");
+	$pub_session->query("INSERT INTO test_tab VALUES (99999, 'foobar')");
 
 	# 2PC transaction gets aborted
-	$node_publisher->safe_psql('postgres',
-		"ROLLBACK PREPARED 'test_prepared_tab';");
+	$pub_session->query("ROLLBACK PREPARED 'test_prepared_tab';");
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	# check that transaction is aborted on subscriber,
 	# but the extra INSERT outside of the 2PC still was replicated
-	$result = $node_subscriber->safe_psql('postgres',
+	$result = $sub_session->query(
 		"SELECT count(*), count(c), count(d = 999) FROM test_tab");
 	is($result, qq(3|3|3),
 		'check the outside insert was copied to subscriber');
 
-	$result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(0), 'transaction is aborted on subscriber');
 
 	###############################
@@ -239,56 +242,56 @@ sub test_streaming
 	###############################
 
 	# First, delete the data except for 2 rows (will be replicated)
-	$node_publisher->safe_psql('postgres',
-		"DELETE FROM test_tab WHERE a > 2;");
+	$pub_session->query("DELETE FROM test_tab WHERE a > 2;");
 
 	# Check the subscriber log from now on.
 	$offset = -s $node_subscriber->logfile;
 
 	# Then insert, update and delete some rows.
-	$node_publisher->safe_psql(
-		'postgres', q{
+	$pub_session->query(
+		q{
 		BEGIN;
 		INSERT INTO test_tab SELECT i, sha256(i::text::bytea) FROM generate_series(3, 5) s(i);
 		UPDATE test_tab SET b = sha256(b) WHERE mod(a,2) = 0;
 		DELETE FROM test_tab WHERE mod(a,3) = 0;
 		PREPARE TRANSACTION 'test_prepared_tab';});
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	check_parallel_log($node_subscriber, $offset, $is_parallel, 'PREPARE');
 
 	# check that transaction is in prepared state on subscriber
-	$result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(1), 'transaction is prepared on subscriber');
 
 	# Insert a different record (now we are outside of the 2PC transaction)
 	# Note: the 2PC transaction still holds row locks so make sure this insert is for a separate primary key
-	$node_publisher->safe_psql('postgres',
-		"INSERT INTO test_tab VALUES (99999, 'foobar')");
+	$pub_session->query("INSERT INTO test_tab VALUES (99999, 'foobar')");
 
 	# 2PC transaction gets committed
-	$node_publisher->safe_psql('postgres',
-		"COMMIT PREPARED 'test_prepared_tab';");
+	$pub_session->query("COMMIT PREPARED 'test_prepared_tab';");
 
-	$node_publisher->wait_for_catchup($appname);
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
 
 	# check that transaction is committed on subscriber
-	$result = $node_subscriber->safe_psql('postgres',
+	$result = $sub_session->query(
 		"SELECT count(*), count(c), count(d = 999) FROM test_tab");
 	is($result, qq(5|5|5),
 		'Rows inserted by 2PC (as well as outside insert) have committed on subscriber, and extra columns contain local defaults'
 	);
 
-	$result = $node_subscriber->safe_psql('postgres',
-		"SELECT count(*) FROM pg_prepared_xacts;");
+	$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 	is($result, qq(0), 'transaction is committed on subscriber');
 
 	# Cleanup the test data
-	$node_publisher->safe_psql('postgres',
-		"DELETE FROM test_tab WHERE a > 2;");
-	$node_publisher->wait_for_catchup($appname);
+	$pub_session->query("DELETE FROM test_tab WHERE a > 2;");
+	$node_publisher->wait_for_catchup($appname, undef, undef,
+		session => $pub_session);
+
+	$pub_session->quit;
+	$sub_session->quit;
 }
 
 ###############################
