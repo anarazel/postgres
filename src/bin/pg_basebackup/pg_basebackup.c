@@ -174,6 +174,9 @@ static char *progress_filename = NULL;
 /* Pipe to communicate with background wal receiver process */
 #ifndef WIN32
 static int	bgpipe[2] = {-1, -1};
+#else
+/* Event to wake up the background wal receiver thread */
+static HANDLE bgevent = NULL;
 #endif
 
 /* Handle to child process */
@@ -556,6 +559,7 @@ LogStreamerMain(logstreamer_param *param)
 	stream.stop_socket = bgpipe[0];
 #else
 	stream.stop_socket = PGINVALID_SOCKET;
+	stream.stop_event = bgevent;
 #endif
 	stream.standby_message_timeout = standby_message_timeout;
 	stream.synchronous = false;
@@ -637,6 +641,18 @@ StartLogStreamer(char *startpos, uint32 timeline, char *sysidentifier,
 	/* Create our background pipe */
 	if (pipe(bgpipe) < 0)
 		pg_fatal("could not create pipe for background process: %m");
+#else
+
+	/*
+	 * Create the event to wake up the background thread, auto-resetting, so
+	 * that it doesn't keep waking up the thread.
+	 */
+	bgevent = CreateEvent(NULL, FALSE, FALSE, NULL);
+	if (bgevent == NULL)
+	{
+		_dosmaperr(GetLastError());
+		pg_fatal("could not create event for background thread: %m");
+	}
 #endif
 
 	/* Get a second connection */
@@ -2236,12 +2252,18 @@ BaseBackup(char *compression_algorithm, char *compression_detail,
 		/*
 		 * On Windows, since we are in the same process, we can just store the
 		 * value directly in the variable, and then set the flag that says
-		 * it's there.
+		 * it's there.  Then set the event the thread waits for in addition to
+		 * its connection, so that it notices promptly.
 		 */
 		if (!pg_parse_lsn(xlogend, &xlogendptr))
 			pg_fatal("could not parse write-ahead log location \"%s\"",
 					 xlogend);
 		InterlockedIncrement(&has_xlogendptr);
+		if (!SetEvent(bgevent))
+		{
+			_dosmaperr(GetLastError());
+			pg_fatal("could not wake up background thread: %m");
+		}
 
 		/* First wait for the thread to exit */
 		if (WaitForSingleObjectEx((HANDLE) bgchild_handle, INFINITE, FALSE) !=
