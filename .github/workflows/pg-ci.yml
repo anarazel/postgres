@@ -950,11 +950,35 @@ jobs:
       - *ccache_decide_save_step
       - *ccache_save_step
 
+      # TESTING: Put the test installation and the test data on a RAM disk, to
+      # see how long the tests take without being limited by disk I/O.
+      - name: Create RAM disk for test data
+        run: |
+          test ! -e build/testrun && test ! -e build/tmp_install
+          # size in 512 byte sectors
+          dev=$(hdiutil attach -nomount ram://$((4 * 1024 * 1024 * 2)) | awk '{print $1}')
+          diskutil erasevolume APFS ramdisk "$dev"
+          sudo diskutil enableOwnership /Volumes/ramdisk
+          sudo chown "$(id -u):$(id -g)" /Volumes/ramdisk
+          mkdir /Volumes/ramdisk/testrun /Volumes/ramdisk/tmp_install
+          ln -s /Volumes/ramdisk/testrun build/testrun
+          ln -s /Volumes/ramdisk/tmp_install build/tmp_install
+          df -h /Volumes/ramdisk
+          sysctl vm.swapusage
+          vm_stat | grep -i swap
+
       - name: Test world
         env:
           # default is 256, pretty low
           ADDITIONAL_SETUP: ulimit -n 1024
         run: *meson_test_world_cmd
+
+      - name: Show RAM disk and swap usage
+        if: ${{ always() }}
+        run: |
+          df -h /Volumes/ramdisk
+          sysctl vm.swapusage
+          vm_stat | grep -i swap
 
       - name: Stop powermetrics
         if: ${{ always() }}
