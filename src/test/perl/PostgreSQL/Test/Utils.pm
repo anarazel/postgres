@@ -221,6 +221,19 @@ INIT
 	mkdir $tmp_check;
 	mkdir $log_path;
 
+	# On Windows, IPC::Run creates a directory for its temporary files when
+	# it first needs one, after checking that it does not exist yet.  That
+	# fails if a concurrently started test creates the directory in between.
+	# Avoid that by creating the directory here, tolerating it existing.
+	if ($Config{osname} eq 'MSWin32')
+	{
+		my $ipc_run_tmp =
+		  File::Spec->catdir(File::Spec->tmpdir, 'IPC-Run.tmp');
+		mkdir $ipc_run_tmp
+		  or -d $ipc_run_tmp
+		  or die "could not create directory \"$ipc_run_tmp\": $!";
+	}
+
 	# Open the test log file, whose name depends on the test name.
 	$test_logfile = basename($0);
 	$test_logfile =~ s/\.[^.]+$//;
