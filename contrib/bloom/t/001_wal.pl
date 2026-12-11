@@ -10,6 +10,8 @@ use Test::More;
 
 my $node_primary;
 my $node_standby;
+my $psql_primary;
+my $psql_standby;
 
 # Run few queries on both primary and standby and check their results match.
 sub test_index_replay
@@ -32,9 +34,10 @@ SELECT * FROM tst WHERE i = 3 AND t = 'c';
 SELECT * FROM tst WHERE i = 7 AND t = 'e';
 );
 
-	# Run test queries and compare their result
-	my $primary_result = $node_primary->safe_psql("postgres", $queries);
-	my $standby_result = $node_standby->safe_psql("postgres", $queries);
+	# Run test queries and compare their result.  Don't log the results, which
+	# are large.
+	my $primary_result = $psql_primary->query_safe($queries, verbose => 0);
+	my $standby_result = $psql_standby->query_safe($queries, verbose => 0);
 
 	is($primary_result, $standby_result, "$test_name: query result matches");
 	return;
@@ -64,6 +67,11 @@ $node_primary->safe_psql("postgres",
 $node_primary->safe_psql("postgres",
 	"CREATE INDEX bloomidx ON tst USING bloom (i, t) WITH (col1 = 3);");
 
+# Run the test queries in a session on each node, rather than connecting for
+# each comparison.
+$psql_primary = $node_primary->background_psql('postgres');
+$psql_standby = $node_standby->background_psql('postgres');
+
 # Test that queries give same result
 test_index_replay('initial');
 
@@ -80,5 +88,8 @@ for my $i (1 .. 10)
 	);
 	test_index_replay("insert $i");
 }
+
+$psql_primary->quit;
+$psql_standby->quit;
 
 done_testing();
