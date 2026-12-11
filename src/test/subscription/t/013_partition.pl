@@ -25,53 +25,37 @@ $node_subscriber2->start;
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 
 # publisher
-$node_publisher->safe_psql('postgres', "CREATE PUBLICATION pub1");
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub_all FOR ALL TABLES");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab1 (a int PRIMARY KEY, b text) PARTITION BY LIST (a)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab1_1 (b text, a int NOT NULL)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab1 ATTACH PARTITION tab1_1 FOR VALUES IN (1, 2, 3)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab1_2 PARTITION OF tab1 FOR VALUES IN (4, 5, 6)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab1_def PARTITION OF tab1 DEFAULT");
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION pub1 ADD TABLE tab1, tab1_1");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE PUBLICATION pub1;
+	CREATE PUBLICATION pub_all FOR ALL TABLES;
+	CREATE TABLE tab1 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+	CREATE TABLE tab1_1 (b text, a int NOT NULL);
+	ALTER TABLE tab1 ATTACH PARTITION tab1_1 FOR VALUES IN (1, 2, 3);
+	CREATE TABLE tab1_2 PARTITION OF tab1 FOR VALUES IN (4, 5, 6);
+	CREATE TABLE tab1_def PARTITION OF tab1 DEFAULT;
+	ALTER PUBLICATION pub1 ADD TABLE tab1, tab1_1;
+));
 
 # subscriber1
 #
 # This is partitioned differently from the publisher.  tab1_2 is
 # subpartitioned.  This tests the tuple routing code on the
 # subscriber.
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab1 (c text, a int PRIMARY KEY, b text) PARTITION BY LIST (a)"
-);
-# make a BRIN index to test aminsertcleanup logic in subscriber
-$node_subscriber1->safe_psql('postgres',
-	"CREATE INDEX tab1_c_brin_idx ON tab1 USING brin (c)");
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab1_1 (b text, c text DEFAULT 'sub1_tab1', a int NOT NULL)"
-);
-$node_subscriber1->safe_psql('postgres',
-	"ALTER TABLE tab1 ATTACH PARTITION tab1_1 FOR VALUES IN (1, 2, 3)");
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab1_2 PARTITION OF tab1 (c DEFAULT 'sub1_tab1') FOR VALUES IN (4, 5, 6) PARTITION BY LIST (a)"
-);
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab1_2_1 (c text, b text, a int NOT NULL)");
-$node_subscriber1->safe_psql('postgres',
-	"ALTER TABLE tab1_2 ATTACH PARTITION tab1_2_1 FOR VALUES IN (5)");
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab1_2_2 PARTITION OF tab1_2 FOR VALUES IN (4, 6)");
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab1_def PARTITION OF tab1 (c DEFAULT 'sub1_tab1') DEFAULT"
-);
-$node_subscriber1->safe_psql('postgres',
-	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
-);
+$node_subscriber1->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab1 (c text, a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+	-- make a BRIN index to test aminsertcleanup logic in subscriber
+	CREATE INDEX tab1_c_brin_idx ON tab1 USING brin (c);
+	CREATE TABLE tab1_1 (b text, c text DEFAULT 'sub1_tab1', a int NOT NULL);
+	ALTER TABLE tab1 ATTACH PARTITION tab1_1 FOR VALUES IN (1, 2, 3);
+	CREATE TABLE tab1_2 PARTITION OF tab1 (c DEFAULT 'sub1_tab1') FOR VALUES IN (4, 5, 6) PARTITION BY LIST (a);
+	CREATE TABLE tab1_2_1 (c text, b text, a int NOT NULL);
+	ALTER TABLE tab1_2 ATTACH PARTITION tab1_2_1 FOR VALUES IN (5);
+	CREATE TABLE tab1_2_2 PARTITION OF tab1_2 FOR VALUES IN (4, 6);
+	CREATE TABLE tab1_def PARTITION OF tab1 (c DEFAULT 'sub1_tab1') DEFAULT;
+	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1;
+));
 
 # Add set of AFTER replica triggers for testing that they are fired
 # correctly.  This uses a table that records details of all trigger
@@ -111,21 +95,14 @@ ALTER TABLE ONLY tab1_2_2 ENABLE REPLICA TRIGGER sub1_tab1_2_2_log_op_trigger;
 #
 # This does not use partitioning.  The tables match the leaf tables on
 # the publisher.
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1', b text)"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab1_1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1_1', b text)"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab1_2 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1_2', b text)"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab1_def (a int PRIMARY KEY, b text, c text DEFAULT 'sub2_tab1_def')"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE SUBSCRIPTION sub2 CONNECTION '$publisher_connstr' PUBLICATION pub_all"
-);
+$node_subscriber2->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1', b text);
+	CREATE TABLE tab1_1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1_1', b text);
+	CREATE TABLE tab1_2 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1_2', b text);
+	CREATE TABLE tab1_def (a int PRIMARY KEY, b text, c text DEFAULT 'sub2_tab1_def');
+	CREATE SUBSCRIPTION sub2 CONNECTION '$publisher_connstr' PUBLICATION pub_all;
+));
 
 # Add set of AFTER replica triggers for testing that they are fired
 # correctly, using the same method as the first subscriber.
@@ -387,100 +364,69 @@ like(
 # Tests for replication using root table identity and schema
 
 # publisher
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION pub1");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab2 (a int PRIMARY KEY, b text) PARTITION BY LIST (a)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab2_1 (b text, a int NOT NULL)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab2 ATTACH PARTITION tab2_1 FOR VALUES IN (0, 1, 2, 3)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab2_2 PARTITION OF tab2 FOR VALUES IN (5, 6)");
+$node_publisher->safe_psql(
+	'postgres', qq(
+	DROP PUBLICATION pub1;
+	CREATE TABLE tab2 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+	CREATE TABLE tab2_1 (b text, a int NOT NULL);
+	ALTER TABLE tab2 ATTACH PARTITION tab2_1 FOR VALUES IN (0, 1, 2, 3);
+	CREATE TABLE tab2_2 PARTITION OF tab2 FOR VALUES IN (5, 6);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab3 (a int PRIMARY KEY, b text) PARTITION BY LIST (a)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab3_1 PARTITION OF tab3 FOR VALUES IN (0, 1, 2, 3, 5, 6)");
+	CREATE TABLE tab3 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+	CREATE TABLE tab3_1 PARTITION OF tab3 FOR VALUES IN (0, 1, 2, 3, 5, 6);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab4 (a int PRIMARY KEY) PARTITION BY LIST (a)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab4_1 PARTITION OF tab4 FOR VALUES IN (-1, 0, 1) PARTITION BY LIST (a)"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab4_1_1 PARTITION OF tab4_1 FOR VALUES IN (-1, 0, 1)");
+	CREATE TABLE tab4 (a int PRIMARY KEY) PARTITION BY LIST (a);
+	CREATE TABLE tab4_1 PARTITION OF tab4 FOR VALUES IN (-1, 0, 1) PARTITION BY LIST (a);
+	CREATE TABLE tab4_1_1 PARTITION OF tab4_1 FOR VALUES IN (-1, 0, 1);
 
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION pub_all SET (publish_via_partition_root = true)");
-# Note: tab3_1's parent is not in the publication, in which case its
-# changes are published using own identity. For tab2, even though both parent
-# and child tables are present but changes will be replicated via the parent's
-# identity and only once.
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub_viaroot FOR TABLE tab2, tab2_1, tab3_1 WITH (publish_via_partition_root = true)"
-);
+	ALTER PUBLICATION pub_all SET (publish_via_partition_root = true);
+	-- Note: tab3_1's parent is not in the publication, in which case its
+	-- changes are published using own identity. For tab2, even though both parent
+	-- and child tables are present but changes will be replicated via the parent's
+	-- identity and only once.
+	CREATE PUBLICATION pub_viaroot FOR TABLE tab2, tab2_1, tab3_1 WITH (publish_via_partition_root = true);
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub_lower_level FOR TABLE tab4_1 WITH (publish_via_partition_root = true)"
-);
+	CREATE PUBLICATION pub_lower_level FOR TABLE tab4_1 WITH (publish_via_partition_root = true);
 
-# prepare data for the initial sync
-$node_publisher->safe_psql('postgres', "INSERT INTO tab2 VALUES (1)");
-$node_publisher->safe_psql('postgres', "INSERT INTO tab4 VALUES (-1)");
+	-- prepare data for the initial sync
+	INSERT INTO tab2 VALUES (1);
+	INSERT INTO tab4 VALUES (-1);
+));
 
 # subscriber 1
-$node_subscriber1->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab2 (a int PRIMARY KEY, c text DEFAULT 'sub1_tab2', b text) PARTITION BY RANGE (a)"
-);
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab2_1 (c text DEFAULT 'sub1_tab2', b text, a int NOT NULL)"
-);
-$node_subscriber1->safe_psql('postgres',
-	"ALTER TABLE tab2 ATTACH PARTITION tab2_1 FOR VALUES FROM (0) TO (10)");
-$node_subscriber1->safe_psql('postgres',
-	"CREATE TABLE tab3_1 (c text DEFAULT 'sub1_tab3_1', b text, a int NOT NULL PRIMARY KEY)"
-);
-$node_subscriber1->safe_psql('postgres',
-	"CREATE SUBSCRIPTION sub_viaroot CONNECTION '$publisher_connstr' PUBLICATION pub_viaroot"
-);
+$node_subscriber1->safe_psql(
+	'postgres', qq(
+	DROP SUBSCRIPTION sub1;
+	CREATE TABLE tab2 (a int PRIMARY KEY, c text DEFAULT 'sub1_tab2', b text) PARTITION BY RANGE (a);
+	CREATE TABLE tab2_1 (c text DEFAULT 'sub1_tab2', b text, a int NOT NULL);
+	ALTER TABLE tab2 ATTACH PARTITION tab2_1 FOR VALUES FROM (0) TO (10);
+	CREATE TABLE tab3_1 (c text DEFAULT 'sub1_tab3_1', b text, a int NOT NULL PRIMARY KEY);
+	CREATE SUBSCRIPTION sub_viaroot CONNECTION '$publisher_connstr' PUBLICATION pub_viaroot;
+));
 
 # subscriber 2
-$node_subscriber2->safe_psql('postgres', "DROP TABLE tab1");
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1', b text) PARTITION BY HASH (a)"
-);
-# Note: tab1's partitions are named tab1_1 and tab1_2 on the publisher.
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab1_part1 (b text, c text, a int NOT NULL)");
-$node_subscriber2->safe_psql('postgres',
-	"ALTER TABLE tab1 ATTACH PARTITION tab1_part1 FOR VALUES WITH (MODULUS 2, REMAINDER 0)"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab1_part2 PARTITION OF tab1 FOR VALUES WITH (MODULUS 2, REMAINDER 1)"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab2 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab2', b text)"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab3 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab3', b text)"
-);
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab3_1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab3_1', b text)"
-);
+$node_subscriber2->safe_psql(
+	'postgres', qq(
+	DROP TABLE tab1;
+	CREATE TABLE tab1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab1', b text) PARTITION BY HASH (a);
+	-- Note: tab1's partitions are named tab1_1 and tab1_2 on the publisher.
+	CREATE TABLE tab1_part1 (b text, c text, a int NOT NULL);
+	ALTER TABLE tab1 ATTACH PARTITION tab1_part1 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+	CREATE TABLE tab1_part2 PARTITION OF tab1 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+	CREATE TABLE tab2 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab2', b text);
+	CREATE TABLE tab3 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab3', b text);
+	CREATE TABLE tab3_1 (a int PRIMARY KEY, c text DEFAULT 'sub2_tab3_1', b text);
 
-# Note: We create two separate tables, not a partitioned one, so that we can
-# easily identity through which relation were the changes replicated.
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab4 (a int PRIMARY KEY)");
-$node_subscriber2->safe_psql('postgres',
-	"CREATE TABLE tab4_1 (a int PRIMARY KEY)");
-# Since we specified publish_via_partition_root in pub_all and
-# pub_lower_level, all partition tables use their root tables' identity and
-# schema. We set the list of publications so that the FOR ALL TABLES
-# publication is second (the list order matters).
-$node_subscriber2->safe_psql('postgres',
-	"ALTER SUBSCRIPTION sub2 SET PUBLICATION pub_lower_level, pub_all");
+	-- Note: We create two separate tables, not a partitioned one, so that we can
+	-- easily identity through which relation were the changes replicated.
+	CREATE TABLE tab4 (a int PRIMARY KEY);
+	CREATE TABLE tab4_1 (a int PRIMARY KEY);
+	-- Since we specified publish_via_partition_root in pub_all and
+	-- pub_lower_level, all partition tables use their root tables' identity and
+	-- schema. We set the list of publications so that the FOR ALL TABLES
+	-- publication is second (the list order matters).
+	ALTER SUBSCRIPTION sub2 SET PUBLICATION pub_lower_level, pub_all;
+));
 
 # Wait for initial sync of all subscriptions
 $node_subscriber1->wait_for_subscription_sync;
