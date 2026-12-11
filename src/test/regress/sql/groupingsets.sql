@@ -631,10 +631,12 @@ create table gs_group_1 as
 select g100, g10, sum(g::numeric), count(*), max(g::text)
 from gs_data_1 group by cube (g1000, g100,g10);
 
--- Produce results with hash aggregation.
+-- Produce results with hash aggregation.  With less work_mem, nearly every
+-- group would be spilled into a batch of its own.
 
 set enable_hashagg = true;
 set enable_groupagg = false;
+set work_mem = '256kB';
 
 explain (costs off)
 select g100, g10, sum(g::numeric), count(*), max(g::text)
