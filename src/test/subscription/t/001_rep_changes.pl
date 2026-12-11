@@ -20,91 +20,70 @@ $node_subscriber->start;
 
 # Create some preexisting content on publisher
 $node_publisher->safe_psql(
-	'postgres',
-	"CREATE FUNCTION public.pg_get_replica_identity_index(int)
-	 RETURNS regclass LANGUAGE sql AS 'SELECT 1/0'");    # shall not call
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_notrep AS SELECT generate_series(1,10) AS a");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_ins AS SELECT generate_series(1,1002) AS a");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_full AS SELECT generate_series(1,10) AS a");
-$node_publisher->safe_psql('postgres', "CREATE TABLE tab_full2 (x text)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_full2 VALUES ('a'), ('b'), ('b')");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_rep (a int primary key)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_mixed (a int primary key, b text, c numeric)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_mixed (a, b, c) VALUES (1, 'foo', 1.1)");
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_include (a int, b text, CONSTRAINT covering PRIMARY KEY(a) INCLUDE(b))"
-);
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_full_pk (a int primary key, b text)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_full_pk REPLICA IDENTITY FULL");
-# Let this table with REPLICA IDENTITY NOTHING, allowing only INSERT changes.
-$node_publisher->safe_psql('postgres', "CREATE TABLE tab_nothing (a int)");
-$node_publisher->safe_psql('postgres',
-	"ALTER TABLE tab_nothing REPLICA IDENTITY NOTHING");
+	'postgres', q(
+	-- shall not call
+	CREATE FUNCTION public.pg_get_replica_identity_index(int)
+	  RETURNS regclass LANGUAGE sql AS 'SELECT 1/0';
+	CREATE TABLE tab_notrep AS SELECT generate_series(1,10) AS a;
+	CREATE TABLE tab_ins AS SELECT generate_series(1,1002) AS a;
+	CREATE TABLE tab_full AS SELECT generate_series(1,10) AS a;
+	CREATE TABLE tab_full2 (x text);
+	INSERT INTO tab_full2 VALUES ('a'), ('b'), ('b');
+	CREATE TABLE tab_rep (a int primary key);
+	CREATE TABLE tab_mixed (a int primary key, b text, c numeric);
+	INSERT INTO tab_mixed (a, b, c) VALUES (1, 'foo', 1.1);
+	CREATE TABLE tab_include (a int, b text, CONSTRAINT covering PRIMARY KEY(a) INCLUDE(b));
+	CREATE TABLE tab_full_pk (a int primary key, b text);
+	ALTER TABLE tab_full_pk REPLICA IDENTITY FULL;
 
-# Replicate the changes without replica identity index
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_no_replidentity_index(c1 int)");
-$node_publisher->safe_psql('postgres',
-	"CREATE INDEX idx_no_replidentity_index ON tab_no_replidentity_index(c1)"
-);
+	-- Let this table with REPLICA IDENTITY NOTHING, allowing only INSERT changes.
+	CREATE TABLE tab_nothing (a int);
+	ALTER TABLE tab_nothing REPLICA IDENTITY NOTHING;
 
-# Replicate the changes without columns
-$node_publisher->safe_psql('postgres', "CREATE TABLE tab_no_col()");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_no_col default VALUES");
+	-- Replicate the changes without replica identity index
+	CREATE TABLE tab_no_replidentity_index(c1 int);
+	CREATE INDEX idx_no_replidentity_index ON tab_no_replidentity_index(c1);
+
+	-- Replicate the changes without columns
+	CREATE TABLE tab_no_col();
+	INSERT INTO tab_no_col default VALUES;
+));
 
 # Setup structure on subscriber
-$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_notrep (a int)");
-$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_ins (a int)");
-$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_full (a int)");
-$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_full2 (x text)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rep (a int primary key)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_full_pk (a int primary key, b text)");
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE tab_full_pk REPLICA IDENTITY FULL");
-$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_nothing (a int)");
+$node_subscriber->safe_psql(
+	'postgres', q(
+	CREATE TABLE tab_notrep (a int);
+	CREATE TABLE tab_ins (a int);
+	CREATE TABLE tab_full (a int);
+	CREATE TABLE tab_full2 (x text);
+	CREATE TABLE tab_rep (a int primary key);
+	CREATE TABLE tab_full_pk (a int primary key, b text);
+	ALTER TABLE tab_full_pk REPLICA IDENTITY FULL;
+	CREATE TABLE tab_nothing (a int);
 
-# different column count and order than on publisher
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_mixed (d text default 'local', c numeric, b text, a int primary key)"
-);
+	-- different column count and order than on publisher
+	CREATE TABLE tab_mixed (d text default 'local', c numeric, b text, a int primary key);
 
-# replication of the table with included index
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_include (a int, b text, CONSTRAINT covering PRIMARY KEY(a) INCLUDE(b))"
-);
+	-- replication of the table with included index
+	CREATE TABLE tab_include (a int, b text, CONSTRAINT covering PRIMARY KEY(a) INCLUDE(b));
 
-# replication of the table without replica identity index
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_no_replidentity_index(c1 int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE INDEX idx_no_replidentity_index ON tab_no_replidentity_index(c1)"
-);
+	-- replication of the table without replica identity index
+	CREATE TABLE tab_no_replidentity_index(c1 int);
+	CREATE INDEX idx_no_replidentity_index ON tab_no_replidentity_index(c1);
 
-# replication of the table without columns
-$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_no_col()");
+	-- replication of the table without columns
+	CREATE TABLE tab_no_col();
+));
 
 # Setup logical replication
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
-$node_publisher->safe_psql('postgres', "CREATE PUBLICATION tap_pub");
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_ins_only WITH (publish = insert)");
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub ADD TABLE tab_rep, tab_full, tab_full2, tab_mixed, tab_include, tab_nothing, tab_full_pk, tab_no_replidentity_index, tab_no_col"
-);
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION tap_pub_ins_only ADD TABLE tab_ins");
+$node_publisher->safe_psql(
+	'postgres', q(
+	CREATE PUBLICATION tap_pub;
+	CREATE PUBLICATION tap_pub_ins_only WITH (publish = insert);
+	ALTER PUBLICATION tap_pub ADD TABLE tab_rep, tab_full, tab_full2, tab_mixed, tab_include, tab_nothing, tab_full_pk, tab_no_replidentity_index, tab_no_col;
+	ALTER PUBLICATION tap_pub_ins_only ADD TABLE tab_ins;
+));
 
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub CONNECTION '$publisher_connstr' PUBLICATION tap_pub, tap_pub_ins_only"
@@ -124,36 +103,30 @@ $result =
   $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_ins");
 is($result, qq(1002), 'check initial data was copied to subscriber');
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_ins SELECT generate_series(1,50)");
-$node_publisher->safe_psql('postgres', "DELETE FROM tab_ins WHERE a > 20");
-$node_publisher->safe_psql('postgres', "UPDATE tab_ins SET a = -a");
+$node_publisher->safe_psql(
+	'postgres', q(
+	INSERT INTO tab_ins SELECT generate_series(1,50);
+	DELETE FROM tab_ins WHERE a > 20;
+	UPDATE tab_ins SET a = -a;
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_rep SELECT generate_series(1,50)");
-$node_publisher->safe_psql('postgres', "DELETE FROM tab_rep WHERE a > 20");
-$node_publisher->safe_psql('postgres', "UPDATE tab_rep SET a = -a");
+	INSERT INTO tab_rep SELECT generate_series(1,50);
+	DELETE FROM tab_rep WHERE a > 20;
+	UPDATE tab_rep SET a = -a;
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_mixed VALUES (2, 'bar', 2.2)");
+	INSERT INTO tab_mixed VALUES (2, 'bar', 2.2);
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_full_pk VALUES (1, 'foo'), (2, 'baz')");
+	INSERT INTO tab_full_pk VALUES (1, 'foo'), (2, 'baz');
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_nothing VALUES (generate_series(1,20))");
+	INSERT INTO tab_nothing VALUES (generate_series(1,20));
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_include SELECT generate_series(1,50)");
-$node_publisher->safe_psql('postgres',
-	"DELETE FROM tab_include WHERE a > 20");
-$node_publisher->safe_psql('postgres', "UPDATE tab_include SET a = -a");
+	INSERT INTO tab_include SELECT generate_series(1,50);
+	DELETE FROM tab_include WHERE a > 20;
+	UPDATE tab_include SET a = -a;
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_no_replidentity_index VALUES(1)");
+	INSERT INTO tab_no_replidentity_index VALUES(1);
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_no_col default VALUES");
+	INSERT INTO tab_no_col default VALUES;
+));
 
 $node_publisher->wait_for_catchup('tap_sub');
 
