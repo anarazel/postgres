@@ -19,6 +19,7 @@ my $mode = $ENV{PG_TEST_PG_UPGRADE_MODE} || '--copy';
 my $publisher = PostgreSQL::Test::Cluster->new('publisher');
 $publisher->init(allows_streaming => 'logical');
 $publisher->start;
+my $pub_session = $publisher->background_psql('postgres');
 
 # Initialize the old subscriber node
 my $old_sub = PostgreSQL::Test::Cluster->new('old_sub');
@@ -46,7 +47,7 @@ my $connstr = $publisher->connstr . ' dbname=postgres';
 # cluster.
 # ------------------------------------------------------
 # It is sufficient to use disabled subscription to test upgrade failure.
-$publisher->safe_psql('postgres', "CREATE PUBLICATION regress_pub1");
+$pub_session->query("CREATE PUBLICATION regress_pub1");
 $old_sub->safe_psql('postgres',
 	"CREATE SUBSCRIPTION regress_sub1 CONNECTION '$connstr' PUBLICATION regress_pub1 WITH (enabled = false)"
 );
@@ -85,7 +86,7 @@ $new_sub->append_conf('postgresql.conf',
 	"max_active_replication_origins = 10");
 
 # Cleanup
-$publisher->safe_psql('postgres', "DROP PUBLICATION regress_pub1");
+$pub_session->query("DROP PUBLICATION regress_pub1");
 $old_sub->start;
 $old_sub->safe_psql('postgres', "DROP SUBSCRIPTION regress_sub1;");
 
@@ -96,7 +97,7 @@ $old_sub->safe_psql('postgres', "DROP SUBSCRIPTION regress_sub1;");
 # ------------------------------------------------------
 # It is sufficient to use disabled subscription to test upgrade failure.
 
-$publisher->safe_psql('postgres', "CREATE PUBLICATION regress_pub1");
+$pub_session->query("CREATE PUBLICATION regress_pub1");
 $old_sub->safe_psql('postgres',
 	"CREATE SUBSCRIPTION regress_sub1 CONNECTION '$connstr' PUBLICATION regress_pub1 WITH (enabled = false, retain_dead_tuples = true)"
 );
@@ -133,7 +134,7 @@ command_checks_all(
 $new_sub->append_conf('postgresql.conf', 'max_replication_slots = 10');
 
 # Cleanup
-$publisher->safe_psql('postgres', "DROP PUBLICATION regress_pub1");
+$pub_session->query("DROP PUBLICATION regress_pub1");
 $old_sub->start;
 $old_sub->safe_psql('postgres', "DROP SUBSCRIPTION regress_sub1;");
 
@@ -143,8 +144,8 @@ $old_sub->safe_psql('postgres', "DROP SUBSCRIPTION regress_sub1;");
 #    'i' (init) and/or
 # b) the subscription has no replication origin.
 # ------------------------------------------------------
-$publisher->safe_psql(
-	'postgres', qq[
+$pub_session->query(
+	qq[
 		CREATE TABLE tab_primary_key(id serial PRIMARY KEY);
 		INSERT INTO tab_primary_key values(1);
 		CREATE PUBLICATION regress_pub2 FOR TABLE tab_primary_key;
@@ -169,7 +170,7 @@ $old_sub->poll_query_until('postgres', $started_query)
 
 # Setup another logical replication and drop the subscription's replication
 # origin.
-$publisher->safe_psql('postgres', "CREATE PUBLICATION regress_pub3");
+$pub_session->query("CREATE PUBLICATION regress_pub3");
 $old_sub->safe_psql('postgres',
 	"CREATE SUBSCRIPTION regress_sub3 CONNECTION '$connstr' PUBLICATION regress_pub3 WITH (enabled = false)"
 );
@@ -233,14 +234,15 @@ like(
 
 # Cleanup
 $old_sub->start;
-$publisher->safe_psql(
-	'postgres', qq[
+my $old_sub_session = $old_sub->background_psql('postgres');
+$pub_session->query(
+	qq[
 		DROP PUBLICATION regress_pub2;
 		DROP PUBLICATION regress_pub3;
 		DROP TABLE tab_primary_key;
 ]);
-$old_sub->safe_psql(
-	'postgres', qq[
+$old_sub_session->query(
+	qq[
 		DROP SUBSCRIPTION regress_sub2;
 		DROP SUBSCRIPTION regress_sub3;
 		DROP TABLE tab_primary_key;
@@ -252,15 +254,15 @@ rmtree($new_sub->data_dir . "/pg_upgrade_output.d");
 # subscription's running status, failover option, and retain_dead_tuples
 # option. Use multiple tables to verify deterministic pg_dump ordering
 # of subscription relations during --binary-upgrade.
-$publisher->safe_psql(
-	'postgres', qq[
+$pub_session->query(
+	qq[
 		CREATE TABLE tab_upgraded(id int);
 		CREATE TABLE tab_upgraded1(id int);
 		CREATE PUBLICATION regress_pub4 FOR TABLE tab_upgraded, tab_upgraded1;
 ]);
 
-$old_sub->safe_psql(
-	'postgres', qq[
+$old_sub_session->query(
+	qq[
 		CREATE TABLE tab_upgraded(id int);
 		CREATE TABLE tab_upgraded1(id int);
 		CREATE SUBSCRIPTION regress_sub4 CONNECTION '$connstr' PUBLICATION regress_pub4 WITH (failover = true, retain_dead_tuples = true);
@@ -269,100 +271,103 @@ $old_sub->safe_psql(
 # Wait till the tables tab_upgraded and tab_upgraded1 reach 'ready' state
 my $synced_query =
   "SELECT count(1) = 2 FROM pg_subscription_rel WHERE srsubstate = 'r'";
-$old_sub->poll_query_until('postgres', $synced_query)
+$old_sub_session->poll_query_until($synced_query)
   or die "Timed out while waiting for the table to reach ready state";
 
-$publisher->safe_psql('postgres',
+$pub_session->query(
 	"INSERT INTO tab_upgraded1 VALUES (generate_series(1,50))");
-$publisher->wait_for_catchup('regress_sub4');
+$publisher->wait_for_catchup('regress_sub4', undef, undef,
+	session => $pub_session);
 
 # Log a conflict in the conflict log table of regress_sub4, to check that its
 # rows are preserved by the upgrade.
-$old_sub->safe_psql('postgres',
+$old_sub_session->query(
 	"ALTER SUBSCRIPTION regress_sub4 SET (conflict_log_destination = 'table')"
 );
-my $sub4_clt_name = $old_sub->safe_psql('postgres',
+my $sub4_clt_name = $old_sub_session->query(
 	"SELECT c.relname FROM pg_subscription s JOIN pg_class c ON c.oid = s.subconflictlogrelid WHERE s.subname = 'regress_sub4'"
 );
-$publisher->safe_psql('postgres',
-	"ALTER TABLE tab_upgraded1 REPLICA IDENTITY FULL");
-$old_sub->safe_psql('postgres', "DELETE FROM tab_upgraded1 WHERE id = 50");
-$publisher->safe_psql(
-	'postgres', qq[
+$pub_session->query("ALTER TABLE tab_upgraded1 REPLICA IDENTITY FULL");
+$old_sub_session->query("DELETE FROM tab_upgraded1 WHERE id = 50");
+$pub_session->query(
+	qq[
 		DELETE FROM tab_upgraded1 WHERE id = 50;
 		INSERT INTO tab_upgraded1 VALUES (50);
 ]);
-$publisher->wait_for_catchup('regress_sub4');
-$old_sub->poll_query_until('postgres',
+$publisher->wait_for_catchup('regress_sub4', undef, undef,
+	session => $pub_session);
+$old_sub_session->poll_query_until(
 	"SELECT count(*) > 0 FROM pg_conflict.$sub4_clt_name")
   or die "Timed out while waiting for a conflict to be logged";
 
 # The rows of the conflict log table before the upgrade, as text.
 my $sub4_clt_rows_query =
   "SELECT string_agg(t::text, ' ; ' ORDER BY t::text) FROM pg_conflict.$sub4_clt_name t";
-my $sub4_clt_rows = $old_sub->safe_psql('postgres', $sub4_clt_rows_query);
+my $sub4_clt_rows = $old_sub_session->query($sub4_clt_rows_query);
 
 # Change configuration to prepare a subscription table in init state
 $old_sub->append_conf('postgresql.conf',
 	"max_logical_replication_workers = 0");
+$old_sub_session->quit;
 $old_sub->restart;
+$old_sub_session = $old_sub->background_psql('postgres');
 
 # Setup another logical replication
-$publisher->safe_psql(
-	'postgres', qq[
+$pub_session->query(
+	qq[
 		CREATE TABLE tab_upgraded2(id int);
 		CREATE PUBLICATION regress_pub5 FOR TABLE tab_upgraded2;
 ]);
-$old_sub->safe_psql(
-	'postgres', qq[
+$old_sub_session->query(
+	qq[
 		CREATE TABLE tab_upgraded2(id int);
 		CREATE SUBSCRIPTION regress_sub5 CONNECTION '$connstr' PUBLICATION regress_pub5 WITH (conflict_log_destination = 'table');
 ]);
 
 # The table tab_upgraded2 will be in the init state as the subscriber's
 # configuration for max_logical_replication_workers is set to 0.
-my $result = $old_sub->safe_psql('postgres',
+my $result = $old_sub_session->query(
 	"SELECT count(1) = 1 FROM pg_subscription_rel WHERE srsubstate = 'i'");
 is($result, qq(t), "Check that the table is in init state");
 
 # Get the replication origin's remote_lsn of the old subscriber
-my $remote_lsn = $old_sub->safe_psql('postgres',
+my $remote_lsn = $old_sub_session->query(
 	"SELECT remote_lsn FROM pg_replication_origin_status os, pg_subscription s WHERE os.external_id = 'pg_' || s.oid AND s.subname = 'regress_sub4'"
 );
 # Have the subscription in disabled state before upgrade
-$old_sub->safe_psql('postgres', "ALTER SUBSCRIPTION regress_sub5 DISABLE");
+$old_sub_session->query("ALTER SUBSCRIPTION regress_sub5 DISABLE");
 
-my $tab_upgraded_oid = $old_sub->safe_psql('postgres',
+my $tab_upgraded_oid = $old_sub_session->query(
 	"SELECT oid FROM pg_class WHERE relname = 'tab_upgraded'");
-my $tab_upgraded1_oid = $old_sub->safe_psql('postgres',
+my $tab_upgraded1_oid = $old_sub_session->query(
 	"SELECT oid FROM pg_class WHERE relname = 'tab_upgraded1'");
-my $tab_upgraded2_oid = $old_sub->safe_psql('postgres',
+my $tab_upgraded2_oid = $old_sub_session->query(
 	"SELECT oid FROM pg_class WHERE relname = 'tab_upgraded2'");
-my $sub5_oid = $old_sub->safe_psql('postgres',
+my $sub5_oid = $old_sub_session->query(
 	"SELECT oid FROM pg_subscription where subname = 'regress_sub5'");
-my $sub_clt_relid = $old_sub->safe_psql('postgres',
+my $sub_clt_relid = $old_sub_session->query(
 	"SELECT subconflictlogrelid FROM pg_subscription WHERE subname = 'regress_sub5'"
 );
 
 # A privilege granted on the conflict log table must survive the upgrade.
-my $sub_clt_name = $old_sub->safe_psql('postgres',
+my $sub_clt_name = $old_sub_session->query(
 	"SELECT relname FROM pg_class WHERE oid = $sub_clt_relid");
-$old_sub->safe_psql(
-	'postgres', qq[
+$old_sub_session->query(
+	qq[
 		CREATE ROLE regress_clt_user;
 		GRANT DELETE ON pg_conflict.$sub_clt_name TO regress_clt_user;
 ]);
 
 # A comment on the table must survive the upgrade too.
-$old_sub->safe_psql(
-	'postgres', qq[
+$old_sub_session->query(
+	qq[
 		COMMENT ON TABLE pg_conflict.$sub_clt_name IS 'clt table comment';
 ]);
 
 # A privilege revoked on the pg_conflict schema must stay revoked after the
 # upgrade.
-$old_sub->safe_psql('postgres',
-	'REVOKE USAGE ON SCHEMA pg_conflict FROM PUBLIC');
+$old_sub_session->query('REVOKE USAGE ON SCHEMA pg_conflict FROM PUBLIC');
+$old_sub_session->quit;
 $old_sub->stop;
 
 # Change configuration so that initial table sync does not get started
@@ -412,19 +417,20 @@ ok( !-d $new_sub->data_dir . "/pg_upgrade_output.d",
 # states and relations origins are all preserved, and that the conflict
 # detection slot is created.
 # ------------------------------------------------------
-$publisher->safe_psql(
-	'postgres', qq[
+$pub_session->query(
+	qq[
 		INSERT INTO tab_upgraded1 VALUES(51);
 		INSERT INTO tab_upgraded2 VALUES(1);
 ]);
 
 $new_sub->start;
+my $new_sub_session = $new_sub->background_psql('postgres');
 
 # The subscription's running status, failover option, and retain_dead_tuples
 # option should be preserved in the upgraded instance. So regress_sub4 should
 # still have subenabled, subfailover, and subretaindeadtuples set to true,
 # while regress_sub5 should have both set to false.
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT subname, subenabled, subfailover, subretaindeadtuples FROM pg_subscription ORDER BY subname"
 );
 is( $result, qq(regress_sub4|t|t|t
@@ -433,7 +439,7 @@ regress_sub5|f|f|f),
 );
 
 # Subscription relations should be preserved
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT srrelid, srsubstate FROM pg_subscription_rel ORDER BY srrelid");
 is( $result, qq($tab_upgraded_oid|r
 $tab_upgraded1_oid|r
@@ -442,50 +448,50 @@ $tab_upgraded2_oid|i),
 );
 
 # The replication origin's remote_lsn should be preserved
-$sub_oid = $new_sub->safe_psql('postgres',
+$sub_oid = $new_sub_session->query(
 	"SELECT oid FROM pg_subscription WHERE subname = 'regress_sub4'");
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT remote_lsn FROM pg_replication_origin_status WHERE external_id = 'pg_' || $sub_oid"
 );
 is($result, qq($remote_lsn), "remote_lsn should have been preserved");
 
 # The conflict detection slot should be created
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT xmin IS NOT NULL from pg_replication_slots WHERE slot_name = 'pg_conflict_detection'"
 );
 is($result, qq(t), "conflict detection slot exists");
 
 # The subscription oid and the subscription conflict log table relid should be preserved
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT oid FROM pg_subscription WHERE subname = 'regress_sub5'");
 is($result, qq($sub5_oid), "subscription oid should have been preserved");
 
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT subconflictlogrelid FROM pg_subscription WHERE subname = 'regress_sub5'"
 );
 is($result, qq($sub_clt_relid),
 	"subscription conflict log table relid should have been preserved");
 
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT has_table_privilege('regress_clt_user', $sub_clt_relid, 'DELETE'), has_table_privilege('regress_clt_user', $sub_clt_relid, 'INSERT')"
 );
 is($result, qq(t|f),
 	"privileges granted on the subscription conflict log table should have been preserved"
 );
 
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT relacl IS NULL FROM pg_class WHERE relname = '$sub4_clt_name'");
 is($result, qq(t),
 	"restored conflict log table should not inherit default privileges");
 
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT obj_description($sub_clt_relid, 'pg_class')");
 is( $result,
 	qq(clt table comment),
 	"comments on the subscription conflict log table should have been preserved"
 );
 
-$result = $new_sub->safe_psql('postgres',
+$result = $new_sub_session->query(
 	"SELECT has_schema_privilege('regress_clt_user', 'pg_conflict', 'USAGE')"
 );
 is($result, qq(f),
@@ -493,7 +499,7 @@ is($result, qq(f),
 
 # The rows logged in the conflict log table before the upgrade must still be
 # there.
-$result = $new_sub->safe_psql('postgres', $sub4_clt_rows_query);
+$result = $new_sub_session->query($sub4_clt_rows_query);
 is($result, $sub4_clt_rows,
 	"rows of the subscription conflict log table should have been preserved");
 
@@ -501,12 +507,15 @@ is($result, $sub4_clt_rows,
 # 'regress_sub5' are synchronized
 $new_sub->append_conf('postgresql.conf',
 	"max_logical_replication_workers = 10");
+$new_sub_session->quit;
 $new_sub->restart;
 $new_sub->safe_psql('postgres', "ALTER SUBSCRIPTION regress_sub5 ENABLE");
-$new_sub->wait_for_subscription_sync($publisher, 'regress_sub5');
+$new_sub->wait_for_subscription_sync($publisher, 'regress_sub5', undef,
+	publisher_session => $pub_session);
 
 # wait for regress_sub4 to catchup as well
-$publisher->wait_for_catchup('regress_sub4');
+$publisher->wait_for_catchup('regress_sub4', undef, undef,
+	session => $pub_session);
 
 # Rows on tab_upgraded1 and tab_upgraded2 should have been replicated
 $result =
@@ -517,5 +526,7 @@ $result =
 is($result, qq(1),
 	"check the data is synced after enabling the subscription for the table that was in init state"
 );
+
+$pub_session->quit;
 
 done_testing();
