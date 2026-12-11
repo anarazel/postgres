@@ -26,11 +26,13 @@ $node_subscriber->append_conf('postgresql.conf',
 	qq(max_prepared_transactions = 0));
 $node_subscriber->start;
 
+# Run most statements and the waits for catchup in one session per node, while
+# the nodes don't restart.
+my $pub_session = $node_publisher->background_psql('postgres');
+
 # Create some pre-existing content on publisher
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_full (a int PRIMARY KEY)");
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("CREATE TABLE tab_full (a int PRIMARY KEY)");
+$pub_session->query("
 	BEGIN;
 	INSERT INTO tab_full SELECT generate_series(1,10);
 	PREPARE TRANSACTION 'some_initial_data';
@@ -42,8 +44,7 @@ $node_subscriber->safe_psql('postgres',
 
 # Setup logical replication
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub FOR TABLE tab_full");
+$pub_session->query("CREATE PUBLICATION tap_pub FOR TABLE tab_full");
 
 my $appname = 'tap_sub';
 $node_subscriber->safe_psql(
@@ -70,8 +71,7 @@ $node_subscriber->poll_query_until('postgres', $twophase_query)
 # Save the log location, to see the failure of the application
 my $log_location = -s $node_subscriber->logfile;
 
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
 	BEGIN;
 	INSERT INTO tab_full VALUES (11);
 	PREPARE TRANSACTION 'test_prepared_tab_full';");
@@ -84,27 +84,26 @@ $node_subscriber->wait_for_log(
 $node_subscriber->append_conf('postgresql.conf',
 	qq(max_prepared_transactions = 10));
 $node_subscriber->restart;
+my $sub_session = $node_subscriber->background_psql('postgres');
 
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check that transaction is in prepared state on subscriber
-my $result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+my $result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(1), 'transaction is prepared on subscriber');
 
 # check that 2PC gets committed on subscriber
-$node_publisher->safe_psql('postgres',
-	"COMMIT PREPARED 'test_prepared_tab_full';");
+$pub_session->query("COMMIT PREPARED 'test_prepared_tab_full';");
 
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check that transaction is committed on subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM tab_full where a = 11;");
+$result = $sub_session->query("SELECT count(*) FROM tab_full where a = 11;");
 is($result, qq(1), 'Row inserted via 2PC has committed on subscriber');
 
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(0), 'transaction is committed on subscriber');
 
 ###############################
@@ -112,32 +111,29 @@ is($result, qq(0), 'transaction is committed on subscriber');
 # then ROLLBACK PREPARED
 ###############################
 
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
 	BEGIN;
 	INSERT INTO tab_full VALUES (12);
 	PREPARE TRANSACTION 'test_prepared_tab_full';");
 
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check that transaction is in prepared state on subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(1), 'transaction is prepared on subscriber');
 
 # check that 2PC gets aborted on subscriber
-$node_publisher->safe_psql('postgres',
-	"ROLLBACK PREPARED 'test_prepared_tab_full';");
+$pub_session->query("ROLLBACK PREPARED 'test_prepared_tab_full';");
 
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check that transaction is aborted on subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM tab_full where a = 12;");
+$result = $sub_session->query("SELECT count(*) FROM tab_full where a = 12;");
 is($result, qq(0), 'Row inserted via 2PC is not present on subscriber');
 
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(0), 'transaction is aborted on subscriber');
 
 ###############################
@@ -145,13 +141,14 @@ is($result, qq(0), 'transaction is aborted on subscriber');
 # (publisher and subscriber crash)
 ###############################
 
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
     BEGIN;
     INSERT INTO tab_full VALUES (12);
     INSERT INTO tab_full VALUES (13);
     PREPARE TRANSACTION 'test_prepared_tab';");
 
+$pub_session->quit;
+$sub_session->quit;
 $node_subscriber->stop('immediate');
 $node_publisher->stop('immediate');
 
@@ -235,15 +232,17 @@ $node_publisher->safe_psql(
 
 $node_publisher->stop('immediate');
 $node_publisher->start;
+$pub_session = $node_publisher->background_psql('postgres');
+$sub_session = $node_subscriber->background_psql('postgres');
 
 # commit post the restart
-$node_publisher->safe_psql('postgres',
-	"COMMIT PREPARED 'test_prepared_tab';");
-$node_publisher->wait_for_catchup($appname);
+$pub_session->query("COMMIT PREPARED 'test_prepared_tab';");
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check inserts are visible
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM tab_full where a IN (16,17);");
+$result =
+  $sub_session->query("SELECT count(*) FROM tab_full where a IN (16,17);");
 is($result, qq(2), 'Rows inserted via 2PC are visible on the subscriber');
 
 ###############################
@@ -251,8 +250,7 @@ is($result, qq(2), 'Rows inserted via 2PC are visible on the subscriber');
 ###############################
 
 # check that 2PC gets replicated to subscriber
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
 	BEGIN;
 	INSERT INTO tab_full VALUES (21);
 	SAVEPOINT sp_inner;
@@ -260,26 +258,25 @@ $node_publisher->safe_psql(
 	ROLLBACK TO SAVEPOINT sp_inner;
 	PREPARE TRANSACTION 'outer';
 	");
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check that transaction is in prepared state on subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(1), 'transaction is prepared on subscriber');
 
 # COMMIT
-$node_publisher->safe_psql('postgres', "COMMIT PREPARED 'outer';");
+$pub_session->query("COMMIT PREPARED 'outer';");
 
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check the transaction state on subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(0), 'transaction is ended on subscriber');
 
 # check inserts are visible. 22 should be rolled back. 21 should be committed.
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT a FROM tab_full where a IN (21,22);");
+$result = $sub_session->query("SELECT a FROM tab_full where a IN (21,22);");
 is($result, qq(21), 'Rows committed are on the subscriber');
 
 ###############################
@@ -287,26 +284,25 @@ is($result, qq(21), 'Rows committed are on the subscriber');
 ###############################
 
 # check that 2PC gets replicated to subscriber
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
 	BEGIN;
 	INSERT INTO tab_full VALUES (51);
 	PREPARE TRANSACTION '';");
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # check that transaction is in prepared state on subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(1), 'transaction is prepared on subscriber');
 
 # ROLLBACK
-$node_publisher->safe_psql('postgres', "ROLLBACK PREPARED '';");
+$pub_session->query("ROLLBACK PREPARED '';");
 
 # check that 2PC gets aborted on subscriber
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(0), 'transaction is aborted on subscriber');
 
 ###############################
@@ -319,16 +315,14 @@ is($result, qq(0), 'transaction is aborted on subscriber');
 ###############################
 
 # An empty prepared transaction that is committed.
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
 	BEGIN;
 	SELECT a FROM tab_full WHERE a = 1 FOR SHARE;
 	PREPARE TRANSACTION 'test_empty_prepared';
 	COMMIT PREPARED 'test_empty_prepared';");
 
 # An empty prepared transaction that is rolled back.
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
 	BEGIN;
 	SELECT a FROM tab_full WHERE a = 1 FOR SHARE;
 	PREPARE TRANSACTION 'test_empty_prepared';
@@ -336,17 +330,16 @@ $node_publisher->safe_psql(
 
 # A subsequent normal change must still replicate.  Reaching catchup confirms
 # the apply worker was not stalled by the empty prepared transactions above.
-$node_publisher->safe_psql('postgres', "INSERT INTO tab_full VALUES (31);");
-$node_publisher->wait_for_catchup($appname);
+$pub_session->query("INSERT INTO tab_full VALUES (31);");
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # The empty transactions must not have been prepared on the subscriber.
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(0), 'empty prepared transaction is not replicated');
 
 # The subsequent change is visible, so replication is healthy.
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM tab_full WHERE a = 31;");
+$result = $sub_session->query("SELECT count(*) FROM tab_full WHERE a = 31;");
 is($result, qq(1),
 	'replication continues after an empty prepared transaction');
 
@@ -355,80 +348,75 @@ is($result, qq(1),
 ###############################
 
 #create some test tables for copy tests
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE tab_copy (a int PRIMARY KEY)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab_copy SELECT generate_series(1,5);");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_copy (a int PRIMARY KEY)");
-$node_subscriber->safe_psql('postgres', "INSERT INTO tab_copy VALUES (88);");
-$result =
-  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_copy;");
+$pub_session->query("CREATE TABLE tab_copy (a int PRIMARY KEY)");
+$pub_session->query("INSERT INTO tab_copy SELECT generate_series(1,5);");
+$sub_session->query("CREATE TABLE tab_copy (a int PRIMARY KEY)");
+$sub_session->query("INSERT INTO tab_copy VALUES (88);");
+$result = $sub_session->query("SELECT count(*) FROM tab_copy;");
 is($result, qq(1), 'initial data in subscriber table');
 
 # Setup logical replication
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_copy FOR TABLE tab_copy;");
+$pub_session->query("CREATE PUBLICATION tap_pub_copy FOR TABLE tab_copy;");
 
 my $appname_copy = 'appname_copy';
-$node_subscriber->safe_psql(
-	'postgres', "
+$sub_session->query("
 	CREATE SUBSCRIPTION tap_sub_copy
 	CONNECTION '$publisher_connstr application_name=$appname_copy'
 	PUBLICATION tap_pub_copy
 	WITH (two_phase=on, copy_data=false);");
 
 # Wait for initial table sync to finish
-$node_subscriber->wait_for_subscription_sync($node_publisher, $appname_copy);
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, $appname_copy, undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
 
 # Also wait for two-phase to be enabled
-$node_subscriber->poll_query_until('postgres', $twophase_query)
+$sub_session->poll_query_until($twophase_query)
   or die "Timed out while waiting for subscriber to enable twophase";
 
 # Check that the initial table data was NOT replicated (because we said copy_data=false)
-$result =
-  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_copy;");
+$result = $sub_session->query("SELECT count(*) FROM tab_copy;");
 is($result, qq(1), 'initial data in subscriber table');
 
 # Now do a prepare on publisher and check that it IS replicated
-$node_publisher->safe_psql(
-	'postgres', "
+$pub_session->query("
     BEGIN;
     INSERT INTO tab_copy VALUES (99);
     PREPARE TRANSACTION 'mygid';");
 
 # Wait for both subscribers to catchup
-$node_publisher->wait_for_catchup($appname_copy);
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname_copy, undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # Check that the transaction has been prepared on the subscriber, there will be 2
 # prepared transactions for the 2 subscriptions.
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(2), 'transaction is prepared on subscriber');
 
 # Now commit the insert and verify that it IS replicated
-$node_publisher->safe_psql('postgres', "COMMIT PREPARED 'mygid';");
+$pub_session->query("COMMIT PREPARED 'mygid';");
 
-$result =
-  $node_publisher->safe_psql('postgres', "SELECT count(*) FROM tab_copy;");
+$result = $pub_session->query("SELECT count(*) FROM tab_copy;");
 is($result, qq(6), 'publisher inserted data');
 
 # Wait for both subscribers to catchup
-$node_publisher->wait_for_catchup($appname_copy);
-$node_publisher->wait_for_catchup($appname);
+$node_publisher->wait_for_catchup($appname_copy, undef, undef,
+	session => $pub_session);
+$node_publisher->wait_for_catchup($appname, undef, undef,
+	session => $pub_session);
 
 # Make sure there are no prepared transactions on the subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(0), 'should be no prepared transactions on subscriber');
 
-$result =
-  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_copy;");
+$result = $sub_session->query("SELECT count(*) FROM tab_copy;");
 is($result, qq(2), 'replicated data in subscriber table');
 
 # Clean up
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub");
+$sub_session->query("DROP SUBSCRIPTION tap_sub");
 
 ###############################
 # Verify that setting two_phase to true when it is already enabled does not
@@ -436,19 +424,18 @@ $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub");
 ###############################
 
 # Confirm that the two-phase slot option is enabled before altering
-$result = $node_publisher->safe_psql('postgres',
+$result = $pub_session->query(
 	"SELECT two_phase FROM pg_replication_slots WHERE slot_name = 'tap_sub_copy';"
 );
 is($result, qq(t), 'two-phase is enabled');
 
-$node_subscriber->safe_psql('postgres',
-	"ALTER SUBSCRIPTION tap_sub_copy DISABLE;");
-$node_subscriber->poll_query_until('postgres',
+$sub_session->query("ALTER SUBSCRIPTION tap_sub_copy DISABLE;");
+$sub_session->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
 );
-$node_subscriber->safe_psql('postgres',
+$sub_session->query(
 	"ALTER SUBSCRIPTION tap_sub_copy SET (two_phase = true);");
-$result = $node_subscriber->safe_psql('postgres',
+$result = $sub_session->query(
 	"SELECT subtwophasestate FROM pg_subscription WHERE subname = 'tap_sub_copy';"
 );
 is($result, qq(e), 'two-phase subscription option remains enabled');
@@ -457,22 +444,24 @@ is($result, qq(e), 'two-phase subscription option remains enabled');
 # Alter the subscription to set two_phase to false.
 # Verify that the altered subscription reflects the new two_phase option.
 ###############################
-$node_subscriber->safe_psql(
-	'postgres', "
+$sub_session->query("
     ALTER SUBSCRIPTION tap_sub_copy SET (two_phase = false);
     ALTER SUBSCRIPTION tap_sub_copy ENABLE;");
 
 # Wait for subscription startup
-$node_subscriber->wait_for_subscription_sync($node_publisher, $appname_copy);
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, $appname_copy, undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
 
 # Make sure that the two-phase is disabled on the subscriber
-$result = $node_subscriber->safe_psql('postgres',
+$result = $sub_session->query(
 	"SELECT subtwophasestate FROM pg_subscription WHERE subname = 'tap_sub_copy';"
 );
 is($result, qq(d), 'two-phase subscription option should be disabled');
 
 # Make sure that the two-phase slot option is also disabled
-$result = $node_publisher->safe_psql('postgres',
+$result = $pub_session->query(
 	"SELECT two_phase FROM pg_replication_slots WHERE slot_name = 'tap_sub_copy';"
 );
 is($result, qq(f), 'two-phase slot option should be disabled');
@@ -480,19 +469,19 @@ is($result, qq(f), 'two-phase slot option should be disabled');
 ###############################
 # Now do a prepare on the publisher and verify that it is not replicated.
 ###############################
-$node_publisher->safe_psql(
-	'postgres', qq{
+$pub_session->query(
+	qq{
     BEGIN;
     INSERT INTO tab_copy VALUES (100);
     PREPARE TRANSACTION 'newgid';
 	});
 
 # Wait for the subscriber to catchup
-$node_publisher->wait_for_catchup($appname_copy);
+$node_publisher->wait_for_catchup($appname_copy, undef, undef,
+	session => $pub_session);
 
 # Make sure there are no prepared transactions on the subscriber
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_prepared_xacts;");
+$result = $sub_session->query("SELECT count(*) FROM pg_prepared_xacts;");
 is($result, qq(0), 'should be no prepared transactions on subscriber');
 
 ###############################
@@ -501,60 +490,59 @@ is($result, qq(0), 'should be no prepared transactions on subscriber');
 # This tests the scenario where both two_phase and failover are altered
 # simultaneously.
 ###############################
-$node_subscriber->safe_psql('postgres',
-	"ALTER SUBSCRIPTION tap_sub_copy DISABLE;");
-$node_subscriber->poll_query_until('postgres',
+$sub_session->query("ALTER SUBSCRIPTION tap_sub_copy DISABLE;");
+$sub_session->poll_query_until(
 	"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
 );
-$node_subscriber->safe_psql(
-	'postgres', "
+$sub_session->query("
     ALTER SUBSCRIPTION tap_sub_copy SET (two_phase = true, failover = true);
     ALTER SUBSCRIPTION tap_sub_copy ENABLE;");
 
 ###############################
 # Now commit the insert and verify that it is replicated.
 ###############################
-$node_publisher->safe_psql('postgres', "COMMIT PREPARED 'newgid';");
+$pub_session->query("COMMIT PREPARED 'newgid';");
 
 # Wait for the subscriber to catchup
-$node_publisher->wait_for_catchup($appname_copy);
+$node_publisher->wait_for_catchup($appname_copy, undef, undef,
+	session => $pub_session);
 
 # Make sure that the committed transaction is replicated.
-$result =
-  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_copy;");
+$result = $sub_session->query("SELECT count(*) FROM tab_copy;");
 is($result, qq(3), 'replicated data in subscriber table');
 
 # Make sure that the two-phase is enabled on the subscriber
-$result = $node_subscriber->safe_psql('postgres',
+$result = $sub_session->query(
 	"SELECT subtwophasestate FROM pg_subscription WHERE subname = 'tap_sub_copy';"
 );
 is($result, qq(e), 'two-phase should be enabled');
 
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_copy;");
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_copy;");
+$sub_session->query("DROP SUBSCRIPTION tap_sub_copy;");
+$pub_session->query("DROP PUBLICATION tap_pub_copy;");
 
 ###############################
 # check all the cleanup
 ###############################
 
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_subscription");
+$result = $sub_session->query("SELECT count(*) FROM pg_subscription");
 is($result, qq(0), 'check subscription was dropped on subscriber');
 
-$result = $node_publisher->safe_psql('postgres',
-	"SELECT count(*) FROM pg_replication_slots");
+$result = $pub_session->query("SELECT count(*) FROM pg_replication_slots");
 is($result, qq(0), 'check replication slot was dropped on publisher');
 
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_subscription_rel");
+$result = $sub_session->query("SELECT count(*) FROM pg_subscription_rel");
 is($result, qq(0),
 	'check subscription relation status was dropped on subscriber');
 
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT count(*) FROM pg_replication_origin");
+$result = $sub_session->query("SELECT count(*) FROM pg_replication_origin");
 is($result, qq(0), 'check replication origin was dropped on subscriber');
+
+$pub_session->quit;
+$sub_session->quit;
 
 $node_subscriber->stop('fast');
 $node_publisher->stop('fast');
 
 done_testing();
+
+
