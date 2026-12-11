@@ -27,10 +27,14 @@ my $node_subscriber = PostgreSQL::Test::Cluster->new('subscriber');
 $node_subscriber->init;
 $node_subscriber->start;
 
+# Run most statements and the waits for catchup in one session per node.
+my $pub_session = $node_publisher->background_psql('postgres');
+my $sub_session = $node_subscriber->background_psql('postgres');
+
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE TABLE tab1 (a int PRIMARY KEY, b int);
 
 	CREATE FUNCTION double(x int) RETURNS int IMMUTABLE LANGUAGE SQL AS 'select x * 2';
@@ -41,8 +45,8 @@ $node_publisher->safe_psql(
 ));
 
 # and the same setup on the subscriber
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 	CREATE TABLE tab1 (a int PRIMARY KEY, b int);
 
 	CREATE FUNCTION double(x int) RETURNS int IMMUTABLE LANGUAGE SQL AS 'select x * 2';
@@ -50,31 +54,32 @@ $node_subscriber->safe_psql(
 	CREATE INDEX ON tab1 (b) WHERE a > double(1);
 ));
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub1 FOR ALL TABLES");
+$pub_session->query("CREATE PUBLICATION pub1 FOR ALL TABLES");
 
-$node_subscriber->safe_psql('postgres',
+$sub_session->query(
 	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
 );
 
-$node_publisher->wait_for_catchup('sub1');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
 
 # This would crash, first on the publisher, and then (if the publisher
 # is fixed) on the subscriber.
-$node_publisher->safe_psql('postgres', "INSERT INTO tab1 VALUES (1, 2)");
+$pub_session->query("INSERT INTO tab1 VALUES (1, 2)");
 
-$node_publisher->wait_for_catchup('sub1');
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
 
 pass('index predicates do not cause crash');
 
 # We'll re-use these nodes below, so drop their replication state and tables.
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 	DROP SUBSCRIPTION sub1;
 	DROP TABLE tab1;
 ));
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	DROP PUBLICATION pub1;
 	DROP TABLE tab1;
 ));
@@ -88,8 +93,7 @@ $node_publisher->safe_psql(
 # identity set before accepting updates.  If it did not it would cause
 # an error when an update was attempted.
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION pub FOR ALL TABLES");
+$pub_session->query("CREATE PUBLICATION pub FOR ALL TABLES");
 
 is( $node_publisher->psql(
 		'postgres',
@@ -106,7 +110,7 @@ is( $node_publisher->psql(
 );
 
 # Again, drop replication state but not tables.
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION pub");
+$pub_session->query("DROP PUBLICATION pub");
 
 
 # Bug #16643 - https://postgr.es/m/16643-eaadeb2a1a58d28c@postgresql.org
@@ -164,9 +168,9 @@ is($node_twoways->safe_psql('d2', "SELECT count(f) FROM t2"),
 # The publisher, twoways and subscriber nodes serve as N1, N2 and N3 below.
 
 # Create the tables in all nodes.
-$node_publisher->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
+$pub_session->query("CREATE TABLE tab1 (a int)");
 $node_twoways->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
-$node_subscriber->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
+$sub_session->query("CREATE TABLE tab1 (a int)");
 
 # Create a cascaded replication setup like:
 # N1 - Create publication testpub1.
@@ -176,8 +180,7 @@ $node_subscriber->safe_psql('postgres', "CREATE TABLE tab1 (a int)");
 #
 # Note that subscription on N3 needs to be created before subscription on N2 to
 # test whether the data written by tablesync worker of N2 gets replicated.
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION testpub1 FOR TABLE tab1");
+$pub_session->query("CREATE PUBLICATION testpub1 FOR TABLE tab1");
 
 $node_twoways->safe_psql('postgres',
 	"CREATE PUBLICATION testpub2 FOR TABLE tab1");
@@ -185,7 +188,7 @@ $node_twoways->safe_psql('postgres',
 my $publisher1_connstr = $node_publisher->connstr . ' dbname=postgres';
 my $publisher2_connstr = $node_twoways->connstr . ' dbname=postgres';
 
-$node_subscriber->safe_psql('postgres',
+$sub_session->query(
 	"CREATE SUBSCRIPTION testsub2 CONNECTION '$publisher2_connstr' PUBLICATION testpub2"
 );
 
@@ -193,26 +196,26 @@ $node_twoways->safe_psql('postgres',
 	"CREATE SUBSCRIPTION testsub1 CONNECTION '$publisher1_connstr' PUBLICATION testpub1"
 );
 
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO tab1 values(generate_series(1,10))");
+$pub_session->query("INSERT INTO tab1 values(generate_series(1,10))");
 
 # Verify that the data is cascaded from testpub1 to testsub1 and further from
 # testpub2 (which had testsub1) to testsub2.
-$node_publisher->wait_for_catchup('testsub1');
+$node_publisher->wait_for_catchup('testsub1', undef, undef,
+	session => $pub_session);
 $node_twoways->wait_for_catchup('testsub2');
 
 # Drop subscriptions as we don't need them anymore
 $node_twoways->safe_psql('postgres', "DROP SUBSCRIPTION testsub1");
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION testsub2");
+$sub_session->query("DROP SUBSCRIPTION testsub2");
 
 # Drop publications as we don't need them anymore
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION testpub1");
+$pub_session->query("DROP PUBLICATION testpub1");
 $node_twoways->safe_psql('postgres', "DROP PUBLICATION testpub2");
 
 # Clean up the tables on both publisher and subscriber as we don't need them
-$node_publisher->safe_psql('postgres', "DROP TABLE tab1");
+$pub_session->query("DROP TABLE tab1");
 $node_twoways->safe_psql('postgres', "DROP TABLE tab1");
-$node_subscriber->safe_psql('postgres', "DROP TABLE tab1");
+$sub_session->query("DROP TABLE tab1");
 
 # https://postgr.es/m/OS0PR01MB61133CA11630DAE45BC6AD95FB939%40OS0PR01MB6113.jpnprd01.prod.outlook.com
 
@@ -221,8 +224,8 @@ $node_subscriber->safe_psql('postgres', "DROP TABLE tab1");
 # UPDATE/DELETE operations during apply on the subscriber side as the columns
 # required to search corresponding rows won't get logged.
 
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE TABLE tab_replidentity_index(a int not null, b int not null);
 	CREATE UNIQUE INDEX idx_replidentity_index_a ON tab_replidentity_index(a);
 	CREATE UNIQUE INDEX idx_replidentity_index_b ON tab_replidentity_index(b);
@@ -233,8 +236,8 @@ $node_publisher->safe_psql(
 	INSERT INTO tab_replidentity_index VALUES(1, 1),(2, 2);
 ));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 	CREATE TABLE tab_replidentity_index(a int not null, b int not null);
 	CREATE UNIQUE INDEX idx_replidentity_index_a ON tab_replidentity_index(a);
 	CREATE UNIQUE INDEX idx_replidentity_index_b ON tab_replidentity_index(b);
@@ -245,56 +248,57 @@ $node_subscriber->safe_psql(
 ));
 
 $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
-$node_publisher->safe_psql('postgres',
+$pub_session->query(
 	"CREATE PUBLICATION tap_pub FOR TABLE tab_replidentity_index");
-$node_subscriber->safe_psql('postgres',
+$sub_session->query(
 	"CREATE SUBSCRIPTION tap_sub CONNECTION '$publisher_connstr' PUBLICATION tap_pub"
 );
 
 # Wait for initial table sync to finish
-$node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub');
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, 'tap_sub', undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
 
-is( $node_subscriber->safe_psql(
-		'postgres', "SELECT * FROM tab_replidentity_index"),
+is( scalar($sub_session->query("SELECT * FROM tab_replidentity_index")),
 	qq(1|1
 2|2),
 	"check initial data on subscriber");
 
 # Set REPLICA IDENTITY to idx_replidentity_index_b on publisher, then run UPDATE and DELETE.
-$node_publisher->safe_psql(
-	'postgres', qq[
+$pub_session->query(
+	qq[
 	ALTER TABLE tab_replidentity_index REPLICA IDENTITY USING INDEX idx_replidentity_index_b;
 	UPDATE tab_replidentity_index SET a = -a WHERE a = 1;
 	DELETE FROM tab_replidentity_index WHERE a = 2;
 ]);
 
-$node_publisher->wait_for_catchup('tap_sub');
-is( $node_subscriber->safe_psql(
-		'postgres', "SELECT * FROM tab_replidentity_index"),
-	qq(-1|1),
-	"update works with REPLICA IDENTITY");
+$node_publisher->wait_for_catchup('tap_sub', undef, undef,
+	session => $pub_session);
+is(scalar($sub_session->query("SELECT * FROM tab_replidentity_index")),
+	qq(-1|1), "update works with REPLICA IDENTITY");
 
 # Clean up
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub");
-$node_publisher->safe_psql(
-	'postgres', qq(
+$sub_session->query("DROP SUBSCRIPTION tap_sub");
+$pub_session->query(
+	qq(
 	DROP PUBLICATION tap_pub;
 	DROP TABLE tab_replidentity_index;
 ));
-$node_subscriber->safe_psql('postgres', "DROP TABLE tab_replidentity_index");
+$sub_session->query("DROP TABLE tab_replidentity_index");
 
 # Test schema invalidation by renaming the schema
 
 # Create tables on publisher
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE SCHEMA sch1;
 	CREATE TABLE sch1.t1 (c1 int);
 ));
 
 # Create tables on subscriber
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 	CREATE SCHEMA sch1;
 	CREATE TABLE sch1.t1 (c1 int);
 	CREATE SCHEMA sch2;
@@ -302,18 +306,19 @@ $node_subscriber->safe_psql(
 ));
 
 # Setup logical replication that will cover t1 under both schema names
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_sch FOR ALL TABLES");
-$node_subscriber->safe_psql('postgres',
+$pub_session->query("CREATE PUBLICATION tap_pub_sch FOR ALL TABLES");
+$sub_session->query(
 	"CREATE SUBSCRIPTION tap_sub_sch CONNECTION '$publisher_connstr' PUBLICATION tap_pub_sch"
 );
 
 # Wait for initial table sync to finish
-$node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub_sch');
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, 'tap_sub_sch', undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
 
 # Check what happens to data inserted before and after schema rename
-$node_publisher->safe_psql(
-	'postgres',
+$pub_session->query(
 	"begin;
 insert into sch1.t1 values(1);
 alter schema sch1 rename to sch2;
@@ -323,37 +328,42 @@ insert into sch1.t1 values(2);
 insert into sch2.t1 values(3);
 commit;");
 
-$node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub_sch');
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, 'tap_sub_sch', undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
 
 # Subscriber's sch1.t1 should receive the row inserted into the new sch1.t1,
 # but not the row inserted into the old sch1.t1 post-rename.
-my $result = $node_subscriber->safe_psql('postgres', "SELECT * FROM sch1.t1");
+my $result = $sub_session->query("SELECT * FROM sch1.t1");
 is( $result, qq(1
 2), 'check data in subscriber sch1.t1 after schema rename');
 
 # Subscriber's sch2.t1 won't have gotten anything yet ...
-$result = $node_subscriber->safe_psql('postgres', "SELECT * FROM sch2.t1");
+$result = $sub_session->query("SELECT * FROM sch2.t1");
 is($result, '', 'no data yet in subscriber sch2.t1 after schema rename');
 
 # ... but it should show up after REFRESH.
-$node_subscriber->safe_psql('postgres',
-	'ALTER SUBSCRIPTION tap_sub_sch REFRESH PUBLICATION');
+$sub_session->query('ALTER SUBSCRIPTION tap_sub_sch REFRESH PUBLICATION');
 
-$node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub_sch');
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, 'tap_sub_sch', undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
 
-$result = $node_subscriber->safe_psql('postgres', "SELECT * FROM sch2.t1");
+$result = $sub_session->query("SELECT * FROM sch2.t1");
 is( $result, qq(1
 3), 'check data in subscriber sch2.t1 after schema rename');
 
 # Again, drop replication state but not tables.
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_sch");
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_sch");
+$sub_session->query("DROP SUBSCRIPTION tap_sub_sch");
+$pub_session->query("DROP PUBLICATION tap_pub_sch");
 
 # The bug was that when the REPLICA IDENTITY FULL is used with dropped
 # we fail to apply updates and deletes
 
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE TABLE dropped_cols (a int, b_drop int, c int);
 	ALTER TABLE dropped_cols REPLICA IDENTITY FULL;
 	CREATE PUBLICATION pub_dropped_cols FOR TABLE dropped_cols;
@@ -361,34 +371,37 @@ $node_publisher->safe_psql(
 	INSERT INTO dropped_cols VALUES (1, 1, 1);
 ));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 	 CREATE TABLE dropped_cols (a int, b_drop int, c int);
 ));
 
 $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
-$node_subscriber->safe_psql('postgres',
+$sub_session->query(
 	"CREATE SUBSCRIPTION sub_dropped_cols CONNECTION '$publisher_connstr' PUBLICATION pub_dropped_cols"
 );
-$node_subscriber->wait_for_subscription_sync;
+$node_subscriber->wait_for_subscription_sync(undef, undef, undef,
+	session => $sub_session);
 
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 		ALTER TABLE dropped_cols DROP COLUMN b_drop;
 ));
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 		ALTER TABLE dropped_cols DROP COLUMN b_drop;
 ));
 
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 		UPDATE dropped_cols SET a = 100;
 ));
-$node_publisher->wait_for_catchup('sub_dropped_cols');
+$node_publisher->wait_for_catchup('sub_dropped_cols', undef, undef,
+	session => $pub_session);
 
-is( $node_subscriber->safe_psql(
-		'postgres', "SELECT count(*) FROM dropped_cols WHERE a = 100"),
+is( scalar(
+		$sub_session->query(
+			"SELECT count(*) FROM dropped_cols WHERE a = 100")),
 	qq(1),
 	'replication with RI FULL and dropped columns');
 
@@ -399,8 +412,8 @@ is( $node_subscriber->safe_psql(
 # Set up a table with schema `(a int, b bool)` where the `b` attribute is
 # missing for one row due to the `ALTER TABLE ... ADD COLUMN ... DEFAULT`
 # fast path.
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE TABLE tab_default (a int);
 	ALTER TABLE tab_default REPLICA IDENTITY FULL;
 	INSERT INTO tab_default VALUES (1);
@@ -410,28 +423,30 @@ $node_publisher->safe_psql(
 ));
 
 # Replicate to the subscriber.
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 	CREATE TABLE tab_default (a int, b bool);
 	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1;
 ));
 
-$node_subscriber->wait_for_subscription_sync($node_publisher, 'sub1');
-$result =
-  $node_subscriber->safe_psql('postgres', "SELECT a, b FROM tab_default");
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, 'sub1', undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
+$result = $sub_session->query("SELECT a, b FROM tab_default");
 is( $result, qq(1|f
 2|t), 'check snapshot on subscriber');
 
 # Update all rows in the table and ensure the rows with the missing `b`
 # attribute replicate correctly.
-$node_publisher->safe_psql('postgres', "UPDATE tab_default SET a = a + 1");
-$node_publisher->wait_for_catchup('sub1');
+$pub_session->query("UPDATE tab_default SET a = a + 1");
+$node_publisher->wait_for_catchup('sub1', undef, undef,
+	session => $pub_session);
 
 # When the bug is present, the `1|f` row will not be updated to `2|f` because
 # the publisher incorrectly fills in `NULL` for `b` and publishes an update
 # for `1|NULL`, which doesn't exist in the subscriber.
-$result =
-  $node_subscriber->safe_psql('postgres', "SELECT a, b FROM tab_default");
+$result = $sub_session->query("SELECT a, b FROM tab_default");
 is( $result, qq(2|f
 3|t), 'check replicated update on subscriber');
 
@@ -454,8 +469,8 @@ is( $node_publisher->psql(
 	'create and immediate drop of replication slot');
 
 # REPLICATION users should not be able to bypass LOAD restrictions.
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE USER repluser REPLICATION;
 ));
 
@@ -481,28 +496,31 @@ like(
 # the changes that have been applied again after restarting.
 
 # Set up a publication with a table
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE TABLE t1 (a int);
 	CREATE PUBLICATION regress_pub FOR TABLE t1;
 ));
 
 # Set up a subscription which subscribes the publication
-$node_subscriber->safe_psql(
-	'postgres', qq(
+$sub_session->query(
+	qq(
 	CREATE TABLE t1 (a int);
 	CREATE SUBSCRIPTION regress_sub CONNECTION '$publisher_connstr' PUBLICATION regress_pub;
 ));
 
-$node_subscriber->wait_for_subscription_sync($node_publisher, 'regress_sub');
+$node_subscriber->wait_for_subscription_sync(
+	$node_publisher, 'regress_sub', undef,
+	session => $sub_session,
+	publisher_session => $pub_session);
 
 # Create an AFTER INSERT trigger on the table that raises and subsequently
 # handles an exception. Subsequent insertions will trigger this exception,
 # causing the apply worker to invoke its error callback with an ERROR. However,
 # since the error is caught within the trigger, the apply worker will continue
 # processing changes.
-$node_subscriber->safe_psql(
-	'postgres', q{
+$sub_session->query(
+	q{
 CREATE FUNCTION handle_exception_trigger()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -527,16 +545,17 @@ ALTER TABLE t1 ENABLE ALWAYS TRIGGER silent_exception_trigger;
 });
 
 # Obtain current remote_lsn value to check its advancement later
-my $remote_lsn = $node_subscriber->safe_psql('postgres',
+my $remote_lsn = $sub_session->query(
 	"SELECT remote_lsn FROM pg_replication_origin_status os, pg_subscription s WHERE os.external_id = 'pg_' || s.oid AND s.subname = 'regress_sub'"
 );
 
 # Insert a tuple to replicate changes
-$node_publisher->safe_psql('postgres', "INSERT INTO t1 VALUES (1);");
-$node_publisher->wait_for_catchup('regress_sub');
+$pub_session->query("INSERT INTO t1 VALUES (1);");
+$node_publisher->wait_for_catchup('regress_sub', undef, undef,
+	session => $pub_session);
 
 # Confirms the origin can be advanced
-$result = $node_subscriber->safe_psql('postgres',
+$result = $sub_session->query(
 	"SELECT remote_lsn > '$remote_lsn' FROM pg_replication_origin_status os, pg_subscription s WHERE os.external_id = 'pg_' || s.oid AND s.subname = 'regress_sub'"
 );
 is($result, 't',
@@ -552,8 +571,8 @@ is($result, 't',
 # The bug is fixed by reducing the lock-level during DROP SUBSCRIPTION.
 
 $publisher_connstr = $node_publisher->connstr . ' dbname=regress_db';
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE DATABASE regress_db;
 	CREATE SUBSCRIPTION regress_sub1 CONNECTION '$publisher_connstr' PUBLICATION regress_pub WITH (connect=false);
 ));
@@ -567,7 +586,7 @@ like(
 	qr/ERROR:  could not drop replication slot "regress_sub1" on publisher/,
 	"could not drop replication slot: error message");
 
-$node_publisher->safe_psql('postgres', "DROP DATABASE regress_db");
+$pub_session->query("DROP DATABASE regress_db");
 
 # https://postgr.es/m/19c7623e882.4080fd5426212.311756747309556767%40zohocorp.com
 
@@ -577,8 +596,8 @@ $node_publisher->safe_psql('postgres', "DROP DATABASE regress_db");
 
 # Create a publication with the zero-division row filter. It always throws an
 # ERROR before publishing changes, when the filter is evaluated.
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	CREATE TABLE tab_upsert (a INT PRIMARY KEY, b INT);
 	CREATE PUBLICATION pub_rowfilter_error FOR TABLE tab_upsert WHERE ((a / 0) > 0);
 	SELECT * FROM pg_create_logical_replication_slot('upsert_slot', 'pgoutput');
@@ -605,8 +624,8 @@ ok( $stderr =~ qr/division by zero/,
 );
 
 # Clean up
-$node_publisher->safe_psql(
-	'postgres', qq(
+$pub_session->query(
+	qq(
 	SELECT pg_drop_replication_slot('upsert_slot');
 	DROP PUBLICATION pub_rowfilter_error;
 	DROP TABLE tab_upsert;
@@ -625,8 +644,8 @@ SKIP:
 	# Use a separate relation per case below.  The publisher sends a RELATION
 	# message for a given relation only once per session, so a second case on
 	# the same relation would never reach the injection point.
-	$node_publisher->safe_psql(
-		'postgres', qq{
+	$pub_session->query(
+		qq{
 CREATE TABLE tab_target_rel1 (a int);
 CREATE TABLE tab_target_rel2 (a int);
 CREATE TABLE tab_target_rel3 (a int);
@@ -637,8 +656,8 @@ CREATE PUBLICATION pub_target_rel
 	});
 
 	$publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
-	$node_subscriber->safe_psql(
-		'postgres', qq{
+	$sub_session->query(
+		qq{
 CREATE EXTENSION IF NOT EXISTS injection_points;
 CREATE TABLE tab_target_rel1 (a int);
 CREATE TABLE tab_target_rel2 (a int);
@@ -651,18 +670,18 @@ CREATE SUBSCRIPTION sub_target_rel
   PUBLICATION pub_target_rel
   WITH (copy_data = false, conflict_log_destination = 'table');
 	});
-	$node_subscriber->wait_for_subscription_sync($node_publisher,
-		'sub_target_rel');
+	$node_subscriber->wait_for_subscription_sync(
+		$node_publisher, 'sub_target_rel', undef,
+		session => $sub_session,
+		publisher_session => $pub_session);
 
 	# The conflict log table of this very subscription will do as a target.
-	my $conflict_log_table = $node_subscriber->safe_psql(
-		'postgres',
+	my $conflict_log_table = $sub_session->query(
 		"SELECT subconflictlogrelid::regclass::text FROM pg_subscription
 		   WHERE subname = 'sub_target_rel'");
 
 	# So will the TOAST table of an ordinary table.
-	my $toast_table = $node_subscriber->safe_psql(
-		'postgres',
+	my $toast_table = $sub_session->query(
 		"SELECT reltoastrelid::regclass::text FROM pg_class
 		   WHERE oid = 'tab_toasted'::regclass");
 	foreach my $case (
@@ -673,15 +692,14 @@ CREATE SUBSCRIPTION sub_target_rel
 	{
 		my ($table, $target, $detail) = @$case;
 
-		$node_subscriber->safe_psql(
-			'postgres', qq{
+		$sub_session->query(
+			qq{
 SELECT injection_points_attach('logical-replication-relation-received',
   'injection_points', 'logicalrep_relation_redirect', '$target');
 		});
 
 		my $log_offset = -s $node_subscriber->logfile;
-		$node_publisher->safe_psql('postgres',
-			"INSERT INTO $table VALUES (1)");
+		$pub_session->query("INSERT INTO $table VALUES (1)");
 
 		$node_subscriber->wait_for_log(
 			qr/cannot use relation "\Q$target\E" as logical replication target/,
@@ -692,22 +710,23 @@ SELECT injection_points_attach('logical-replication-relation-received',
 
 		# Once the relation is no longer rewritten, the apply worker retries
 		# and gets past the change it failed on.
-		$node_subscriber->safe_psql('postgres',
+		$sub_session->query(
 			"SELECT injection_points_detach('logical-replication-relation-received')"
 		);
-		$node_publisher->wait_for_catchup('sub_target_rel');
+		$node_publisher->wait_for_catchup('sub_target_rel', undef, undef,
+			session => $pub_session);
 	}
 
 	# Cleanup
-	$node_subscriber->safe_psql(
-		'postgres', qq{
+	$sub_session->query(
+		qq{
 DROP SUBSCRIPTION sub_target_rel;
 DROP MATERIALIZED VIEW matview_target;
 DROP TABLE tab_target_rel1, tab_target_rel2, tab_target_rel3,
            tab_target_rel4, tab_toasted;
 	});
-	$node_publisher->safe_psql(
-		'postgres', qq{
+	$pub_session->query(
+		qq{
 DROP PUBLICATION pub_target_rel;
 DROP TABLE tab_target_rel1, tab_target_rel2, tab_target_rel3,
            tab_target_rel4;
@@ -717,8 +736,8 @@ DROP TABLE tab_target_rel1, tab_target_rel2, tab_target_rel3,
 	# relation that is dropped concurrently during the refresh.
 
 	# Subscribe to a table and a sequence.
-	$node_publisher->safe_psql(
-		'postgres', qq{
+	$pub_session->query(
+		qq{
 CREATE TABLE tab_drop_refresh (a int);
 CREATE SEQUENCE seq_drop_refresh;
 CREATE PUBLICATION pub_drop_refresh FOR TABLE tab_drop_refresh;
@@ -726,8 +745,8 @@ CREATE PUBLICATION pub_seq_drop_refresh FOR ALL SEQUENCES;
 	});
 
 	$publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
-	$node_subscriber->safe_psql(
-		'postgres', qq{
+	$sub_session->query(
+		qq{
 CREATE EXTENSION IF NOT EXISTS injection_points;
 CREATE TABLE tab_drop_refresh (a int);
 CREATE SEQUENCE seq_drop_refresh;
@@ -736,11 +755,12 @@ CREATE SUBSCRIPTION sub_drop_refresh
   PUBLICATION pub_drop_refresh, pub_seq_drop_refresh
   WITH (copy_data = false, origin = none);
 	});
-	$node_subscriber->wait_for_subscription_sync($node_publisher,
-		'sub_drop_refresh');
+	$node_subscriber->wait_for_subscription_sync(
+		$node_publisher, 'sub_drop_refresh', undef,
+		session => $sub_session,
+		publisher_session => $pub_session);
 
-	$node_publisher->safe_psql(
-		'postgres',
+	$pub_session->query(
 		qq{
 ALTER PUBLICATION pub_drop_refresh DROP TABLE tab_drop_refresh;
 DROP SEQUENCE seq_drop_refresh;
@@ -748,7 +768,7 @@ DROP SEQUENCE seq_drop_refresh;
 
 	# Pause the refresh after it collects the relation list, drop the table
 	# and the sequence, then wake it.
-	$node_subscriber->safe_psql('postgres',
+	$sub_session->query(
 		qq{SELECT injection_points_attach('subscription-refresh-before-origin-check', 'wait');}
 	);
 
@@ -762,13 +782,13 @@ DROP SEQUENCE seq_drop_refresh;
 	$node_subscriber->wait_for_event('client backend',
 		'subscription-refresh-before-origin-check');
 
-	$node_subscriber->safe_psql(
-		'postgres', qq{
+	$sub_session->query(
+		qq{
 DROP TABLE tab_drop_refresh;
 DROP SEQUENCE seq_drop_refresh;
 	});
 
-	$node_subscriber->safe_psql('postgres',
+	$sub_session->query(
 		qq{SELECT injection_points_wakeup('subscription-refresh-before-origin-check');}
 	);
 
@@ -776,14 +796,17 @@ DROP SEQUENCE seq_drop_refresh;
 	# refresh errored out or the backend crashed.
 	ok($psql->quit, 'refresh completed without crashing the server');
 
-	$node_subscriber->safe_psql(
-		'postgres', qq{
+	$sub_session->query(
+		qq{
 SELECT injection_points_detach('subscription-refresh-before-origin-check');
 DROP SUBSCRIPTION sub_drop_refresh;
 	});
-	$node_publisher->safe_psql('postgres',
+	$pub_session->query(
 		qq{DROP PUBLICATION pub_drop_refresh, pub_seq_drop_refresh;});
 }
+
+$pub_session->quit;
+$sub_session->quit;
 
 $node_publisher->stop('fast');
 $node_subscriber->stop('fast');
