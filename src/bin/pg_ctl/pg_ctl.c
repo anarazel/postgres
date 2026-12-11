@@ -26,7 +26,6 @@
 #include "common/file_perm.h"
 #include "common/logging.h"
 #include "common/string.h"
-#include "datatype/timestamp.h"
 #include "getopt_long.h"
 #include "utils/pidfile.h"
 
@@ -69,9 +68,19 @@ typedef enum
 
 #define DEFAULT_WAIT	60
 
-#define WAITS_PER_SEC	10
-StaticAssertDecl(USECS_PER_SEC % WAITS_PER_SEC == 0,
-				 "WAITS_PER_SEC must divide USECS_PER_SEC evenly");
+/*
+ * While waiting for the postmaster to start, stop or be promoted, pg_ctl
+ * checks repeatedly whether it has.  That often takes only milliseconds, so
+ * check soon at first, then less and less often.
+ */
+#define WAIT_MIN_INTERVAL_MS	5
+#define WAIT_MAX_INTERVAL_MS	100
+
+typedef struct WaitPMState
+{
+	struct timeval start;		/* when waiting started */
+	int			secs_reported;	/* seconds reported by wait_next_second() */
+} WaitPMState;
 
 static bool do_wait = true;
 static int	wait_seconds = DEFAULT_WAIT;
@@ -155,6 +164,10 @@ static void free_readfile(char **optlines);
 static pid_t start_postmaster(void);
 static void read_post_opts(void);
 
+static void wait_init(WaitPMState *ws);
+static bool wait_timed_out(WaitPMState *ws);
+static bool wait_next_second(WaitPMState *ws);
+static void wait_sleep(WaitPMState *ws);
 static WaitPMResult wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint);
 static bool wait_for_postmaster_stop(void);
 static bool wait_for_postmaster_promote(void);
@@ -583,6 +596,62 @@ start_postmaster(void)
 
 
 /*
+ * Start waiting, for up to wait_seconds.
+ */
+static void
+wait_init(WaitPMState *ws)
+{
+	gettimeofday(&ws->start, NULL);
+	ws->secs_reported = 0;
+}
+
+/* Milliseconds since waiting started */
+static int64
+wait_elapsed_ms(WaitPMState *ws)
+{
+	struct timeval now;
+
+	gettimeofday(&now, NULL);
+	return (int64) (now.tv_sec - ws->start.tv_sec) * 1000 +
+		(now.tv_usec - ws->start.tv_usec) / 1000;
+}
+
+/* Has waiting taken wait_seconds already? */
+static bool
+wait_timed_out(WaitPMState *ws)
+{
+	return wait_elapsed_ms(ws) >= (int64) wait_seconds * 1000;
+}
+
+/*
+ * Returns true when first called, and then once per second, for printing
+ * progress.
+ */
+static bool
+wait_next_second(WaitPMState *ws)
+{
+	if (wait_elapsed_ms(ws) < (int64) ws->secs_reported * 1000)
+		return false;
+	ws->secs_reported++;
+	return true;
+}
+
+/*
+ * Sleep before checking again, for a quarter of the time waited so far, but
+ * at least WAIT_MIN_INTERVAL_MS and at most WAIT_MAX_INTERVAL_MS.  That way,
+ * we notice at most about a quarter too late that waiting is over.
+ */
+static void
+wait_sleep(WaitPMState *ws)
+{
+	int64		interval_ms = wait_elapsed_ms(ws) / 4;
+
+	interval_ms = Max(interval_ms, WAIT_MIN_INTERVAL_MS);
+	interval_ms = Min(interval_ms, WAIT_MAX_INTERVAL_MS);
+	pg_usleep(interval_ms * 1000);
+}
+
+/*
  * Wait for the postmaster to become ready.
  *
  * On Unix, pm_pid is the PID of the just-launched postmaster.  On Windows,
@@ -599,9 +668,9 @@ start_postmaster(void)
 static WaitPMResult
 wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint)
 {
-	int			i;
+	WaitPMState ws;
 
-	for (i = 0; i < wait_seconds * WAITS_PER_SEC; i++)
+	for (wait_init(&ws); !wait_timed_out(&ws); wait_sleep(&ws))
 	{
 		char	  **optlines;
 		int			numlines;
@@ -685,7 +754,7 @@ wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint)
 		}
 
 		/* Startup still in process; wait, printing a dot once per second */
-		if (i % WAITS_PER_SEC == 0)
+		if (wait_next_second(&ws))
 		{
 #ifdef WIN32
 			if (do_checkpoint)
@@ -705,8 +774,6 @@ wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint)
 #endif
 				print_msg(".");
 		}
-
-		pg_usleep(USECS_PER_SEC / WAITS_PER_SEC);
 	}
 
 	/* out of patience; report that postmaster is still starting up */
@@ -723,9 +790,9 @@ wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint)
 static bool
 wait_for_postmaster_stop(void)
 {
-	int			cnt;
+	WaitPMState ws;
 
-	for (cnt = 0; cnt < wait_seconds * WAITS_PER_SEC; cnt++)
+	for (wait_init(&ws); !wait_timed_out(&ws); wait_sleep(&ws))
 	{
 		pid_t		pid;
 
@@ -743,9 +810,8 @@ wait_for_postmaster_stop(void)
 			return false;		/* postmaster died untimely */
 		}
 
-		if (cnt % WAITS_PER_SEC == 0)
+		if (wait_next_second(&ws))
 			print_msg(".");
-		pg_usleep(USECS_PER_SEC / WAITS_PER_SEC);
 	}
 	return false;				/* timeout reached */
 }
@@ -760,9 +826,9 @@ wait_for_postmaster_stop(void)
 static bool
 wait_for_postmaster_promote(void)
 {
-	int			cnt;
+	WaitPMState ws;
 
-	for (cnt = 0; cnt < wait_seconds * WAITS_PER_SEC; cnt++)
+	for (wait_init(&ws); !wait_timed_out(&ws); wait_sleep(&ws))
 	{
 		pid_t		pid;
 		DBState		state;
@@ -776,9 +842,8 @@ wait_for_postmaster_promote(void)
 		if (state == DB_IN_PRODUCTION)
 			return true;		/* successful promotion */
 
-		if (cnt % WAITS_PER_SEC == 0)
+		if (wait_next_second(&ws))
 			print_msg(".");
-		pg_usleep(USECS_PER_SEC / WAITS_PER_SEC);
 	}
 	return false;				/* timeout reached */
 }
