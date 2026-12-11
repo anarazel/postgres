@@ -54,12 +54,13 @@ $node_primary->psql('postgres', 'vacuum verbose testtab');
 $node_primary->psql('postgres', 'checkpoint');
 
 # Now do some more insert/deletes, another vacuum to ensure full-page writes
-# are done
+# are done.  Like the lock, the TRUNCATE option prevents truncation, but
+# without waiting 5s for the lock, as the vacuum above did already.
 $node_primary->psql(
 	'postgres', qq{
 insert into testtab select generate_series(1,1000), 'foo';
 delete from testtab where ctid > '(8,0)';
-vacuum verbose testtab;
+vacuum (verbose, truncate false) testtab;
 });
 
 # Ensure all buffers are now clean on the standby
