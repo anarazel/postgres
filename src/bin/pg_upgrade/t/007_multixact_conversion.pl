@@ -87,10 +87,10 @@ sub mxact_workload
 			connstr => $node->connstr('postgres'),
 			timeout => $connection_timeout_secs);
 
-		$conn->query_safe("SET log_statement=none", verbose => $verbose)
-		  unless $verbose;
-		$conn->query_safe("SET enable_seqscan=off", verbose => $verbose);
-		$conn->query_safe("BEGIN", verbose => $verbose);
+		$conn->query_safe(
+			($verbose ? "" : "SET log_statement=none;")
+			  . "SET enable_seqscan=off; BEGIN",
+			verbose => $verbose);
 
 		push(@connections, $conn);
 	}
@@ -101,26 +101,27 @@ sub mxact_workload
 	# connections, each SELECT FOR KEY SHARE query generates a new
 	# multixid, containing the XIDs of all the transactions running at
 	# the time, ie. around 20 XIDs.
+	#
+	# Each connection ends its transaction, starts a new one and runs the
+	# query in one round trip.
 	for (my $i = 0; $i < 3000; $i++)
 	{
 		note "generating multixids $i / 3000\n" if ($i % 100 == 0);
 
 		my $conn = $connections[ $i % $nclients ];
 
-		my $sql = ($i % $abort_every == 0) ? "ABORT" : "COMMIT";
-		$conn->query_safe($sql, verbose => $verbose);
-
-		$conn->query_safe("BEGIN", verbose => $verbose);
+		my $sql = ($i % $abort_every == 0) ? "ABORT;" : "COMMIT;";
+		$sql .= " BEGIN;";
 		if ($i % $update_every == 0)
 		{
-			$sql = qq[
+			$sql .= qq[
 			  UPDATE mxofftest SET n_updated = n_updated + 1 WHERE id = ${i} % 50;
 			];
 		}
 		else
 		{
 			my $threshold = int($i / 3000 * 50);
-			$sql = qq[
+			$sql .= qq[
 			  select count(*) from (
 				SELECT * FROM mxofftest WHERE id >= $threshold FOR KEY SHARE
 			  ) as x
@@ -377,7 +378,16 @@ my $old_version;
 		install_path => $ENV{oldinstall});
 	my $new = PostgreSQL::Test::Cluster->new("${tag}_newnode");
 
-	$old->init(extra => ['-k']);
+	# Checksums are now enabled by default, but weren't before 18, so pass
+	# '-k' to initdb on older versions so that upgrades work.
+	if (defined($ENV{oldinstall}))
+	{
+		$old->init(extra => ['-k']);
+	}
+	else
+	{
+		$old->init();
+	}
 
 	$old_version = $old->pg_version;
 	note "old installation is version $old_version\n";
