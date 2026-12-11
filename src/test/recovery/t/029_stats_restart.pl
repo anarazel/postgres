@@ -18,6 +18,11 @@ $node->start;
 my $connect_db = 'postgres';
 my $db_under_test = 'test';
 
+# Session on $connect_db for the queries of the test, see query().  It's
+# opened where enough queries run before the node is stopped next.
+my $psql;
+open_session();
+
 my $sect = "startup";
 
 # Check some WAL statistics after a fresh startup.  The startup process
@@ -34,7 +39,7 @@ cmp_ok(
 	"$sect: increased startup IO reads");
 
 # create test objects
-$node->safe_psql($connect_db, "CREATE DATABASE $db_under_test");
+query("CREATE DATABASE $db_under_test");
 $node->safe_psql($db_under_test,
 	"CREATE TABLE tab_stats_crash_discard_test1 AS SELECT generate_series(1,100) AS a"
 );
@@ -62,6 +67,7 @@ is(have_stats('relation', $dboid, $tableoid),
 	't', "$sect: relation stats do exist");
 
 # regular shutdown
+close_session();
 $node->stop();
 
 # backup stats files
@@ -93,6 +99,7 @@ ok(!-f "$og_stats", "no stats file should exist after immediate shutdown");
 copy($statsfile, $og_stats) or die "Copy failed: $!";
 
 $node->start;
+open_session();
 
 # stats should have been discarded
 $sect = "post immediate";
@@ -117,6 +124,7 @@ is(have_stats('relation', $dboid, $tableoid),
 	't', "$sect: relation stats do exist");
 
 # regular shutdown
+close_session();
 $node->stop();
 
 
@@ -143,6 +151,7 @@ trigger_funcrel_stat();
 $node->stop;
 append_file($og_stats, "XYZ");
 $node->start;
+open_session();
 
 $sect = "invalid_append";
 is(have_stats('database', $dboid, 0), 'f', "$sect: db stats do not exist");
@@ -156,14 +165,16 @@ is(have_stats('relation', $dboid, $tableoid),
 
 # Ensure enough checkpoints to protect against races for test after reset,
 # even on very slow machines.
-$node->safe_psql($connect_db, "CHECKPOINT; CHECKPOINT;");
+query("CHECKPOINT; CHECKPOINT;");
 
 
 ## check checkpoint and wal stats are incremented due to restart
 
 my $ckpt_start = checkpoint_stats();
 my $wal_start = wal_stats();
+close_session();
 $node->restart;
+open_session();
 
 $sect = "post restart";
 my $ckpt_restart = checkpoint_stats();
@@ -188,7 +199,7 @@ is($wal_start->{reset}, $wal_restart->{reset},
 
 ## Check that checkpoint stats are reset, WAL stats aren't affected
 
-$node->safe_psql($connect_db, "SELECT pg_stat_reset_shared('checkpointer')");
+query("SELECT pg_stat_reset_shared('checkpointer')");
 
 $sect = "post ckpt reset";
 my $ckpt_reset = checkpoint_stats();
@@ -211,7 +222,9 @@ is( $wal_start->{reset},
 
 ## check that checkpoint stats stay reset after restart
 
+close_session();
 $node->restart;
+open_session();
 
 $sect = "post ckpt reset & restart";
 my $ckpt_restart_reset = checkpoint_stats();
@@ -243,7 +256,7 @@ is( $wal_start->{reset},
 
 ## check WAL stats stay reset
 
-$node->safe_psql($connect_db, "SELECT pg_stat_reset_shared('wal')");
+query("SELECT pg_stat_reset_shared('wal')");
 
 $sect = "post wal reset";
 my $wal_reset = wal_stats();
@@ -261,6 +274,7 @@ cmp_ok(
 	$wal_restart2->{reset},
 	"$sect: newer stats_reset");
 
+close_session();
 $node->restart;
 
 $sect = "post wal reset & restart";
@@ -296,6 +310,27 @@ cmp_ok(
 $node->stop;
 done_testing();
 
+# Run $sql on $connect_db, in the session if one is open.
+sub query
+{
+	my ($sql) = @_;
+
+	return defined $psql
+	  ? $psql->query($sql)
+	  : $node->safe_psql($connect_db, $sql);
+}
+
+sub open_session
+{
+	$psql = $node->background_psql($connect_db);
+}
+
+sub close_session
+{
+	$psql->quit;
+	undef $psql;
+}
+
 sub trigger_funcrel_stat
 {
 	$node->safe_psql(
@@ -309,8 +344,7 @@ sub have_stats
 {
 	my ($kind, $dboid, $objid) = @_;
 
-	return $node->safe_psql($connect_db,
-		"SELECT pg_stat_have_stats('$kind', $dboid, $objid)");
+	return query("SELECT pg_stat_have_stats('$kind', $dboid, $objid)");
 }
 
 sub overwrite_file
@@ -337,10 +371,9 @@ sub checkpoint_stats
 {
 	my %results;
 
-	$results{count} = $node->safe_psql($connect_db,
-		"SELECT num_timed + num_requested FROM pg_stat_checkpointer");
-	$results{reset} = $node->safe_psql($connect_db,
-		"SELECT stats_reset FROM pg_stat_checkpointer");
+	$results{count} =
+	  query("SELECT num_timed + num_requested FROM pg_stat_checkpointer");
+	$results{reset} = query("SELECT stats_reset FROM pg_stat_checkpointer");
 
 	return \%results;
 }
@@ -348,12 +381,9 @@ sub checkpoint_stats
 sub wal_stats
 {
 	my %results;
-	$results{records} =
-	  $node->safe_psql($connect_db, "SELECT wal_records FROM pg_stat_wal");
-	$results{bytes} =
-	  $node->safe_psql($connect_db, "SELECT wal_bytes FROM pg_stat_wal");
-	$results{reset} =
-	  $node->safe_psql($connect_db, "SELECT stats_reset FROM pg_stat_wal");
+	$results{records} = query("SELECT wal_records FROM pg_stat_wal");
+	$results{bytes} = query("SELECT wal_bytes FROM pg_stat_wal");
+	$results{reset} = query("SELECT stats_reset FROM pg_stat_wal");
 
 	return \%results;
 }
@@ -363,12 +393,12 @@ sub io_stats
 	my ($context, $object, $backend_type) = @_;
 	my %results;
 
-	$results{writes} = $node->safe_psql(
-		$connect_db, qq{SELECT writes FROM pg_stat_io
+	$results{writes} = query(
+		qq{SELECT writes FROM pg_stat_io
   WHERE context = '$context' AND object = '$object' AND
     backend_type = '$backend_type'});
-	$results{reads} = $node->safe_psql(
-		$connect_db, qq{SELECT reads FROM pg_stat_io
+	$results{reads} = query(
+		qq{SELECT reads FROM pg_stat_io
   WHERE context = '$context' AND object = '$object' AND
     backend_type = '$backend_type'});
 
