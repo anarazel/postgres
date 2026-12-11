@@ -33,33 +33,29 @@ cmp_ok(
 	$startup_io_stats->{reads},
 	"$sect: increased startup IO reads");
 
-# create test objects
+# create test objects and collect their oids
 $node->safe_psql($connect_db, "CREATE DATABASE $db_under_test");
-$node->safe_psql($db_under_test,
-	"CREATE TABLE tab_stats_crash_discard_test1 AS SELECT generate_series(1,100) AS a"
-);
-$node->safe_psql($db_under_test,
-	"CREATE FUNCTION func_stats_crash_discard1() RETURNS VOID AS 'select 2;' LANGUAGE SQL IMMUTABLE"
-);
-
-# collect object oids
-my $dboid = $node->safe_psql($db_under_test,
-	"SELECT oid FROM pg_database WHERE datname = '$db_under_test'");
-my $funcoid = $node->safe_psql($db_under_test,
-	"SELECT 'func_stats_crash_discard1()'::regprocedure::oid");
-my $tableoid = $node->safe_psql($db_under_test,
-	"SELECT 'tab_stats_crash_discard_test1'::regclass::oid");
+my ($dboid, $funcoid, $tableoid) = split(
+	/\|/,
+	$node->safe_psql(
+		$db_under_test, qq[
+	CREATE TABLE tab_stats_crash_discard_test1 AS SELECT generate_series(1,100) AS a;
+	CREATE FUNCTION func_stats_crash_discard1() RETURNS VOID AS 'select 2;' LANGUAGE SQL IMMUTABLE;
+	SELECT oid, 'func_stats_crash_discard1()'::regprocedure::oid,
+		'tab_stats_crash_discard_test1'::regclass::oid
+	FROM pg_database WHERE datname = '$db_under_test';
+]));
 
 # generate stats and flush them
 trigger_funcrel_stat();
+my $stats;
 
 # verify stats objects exist
 $sect = "initial";
-is(have_stats('database', $dboid, 0), 't', "$sect: db stats do exist");
-is(have_stats('function', $dboid, $funcoid),
-	't', "$sect: function stats do exist");
-is(have_stats('relation', $dboid, $tableoid),
-	't', "$sect: relation stats do exist");
+$stats = have_stats();
+is($stats->{database}, 't', "$sect: db stats do exist");
+is($stats->{function}, 't', "$sect: function stats do exist");
+is($stats->{relation}, 't', "$sect: relation stats do exist");
 
 # regular shutdown
 $node->stop();
@@ -79,11 +75,10 @@ copy($og_stats, $statsfile) or die "Copy failed: $!";
 $node->start;
 
 $sect = "copy";
-is(have_stats('database', $dboid, 0), 't', "$sect: db stats do exist");
-is(have_stats('function', $dboid, $funcoid),
-	't', "$sect: function stats do exist");
-is(have_stats('relation', $dboid, $tableoid),
-	't', "$sect: relation stats do exist");
+$stats = have_stats();
+is($stats->{database}, 't', "$sect: db stats do exist");
+is($stats->{function}, 't', "$sect: function stats do exist");
+is($stats->{relation}, 't', "$sect: relation stats do exist");
 
 $node->stop('immediate');
 
@@ -96,11 +91,10 @@ $node->start;
 
 # stats should have been discarded
 $sect = "post immediate";
-is(have_stats('database', $dboid, 0), 'f', "$sect: db stats do not exist");
-is(have_stats('function', $dboid, $funcoid),
-	'f', "$sect: function stats do exist");
-is(have_stats('relation', $dboid, $tableoid),
-	'f', "$sect: relation stats do not exist");
+$stats = have_stats();
+is($stats->{database}, 'f', "$sect: db stats do not exist");
+is($stats->{function}, 'f', "$sect: function stats do exist");
+is($stats->{relation}, 'f', "$sect: relation stats do not exist");
 
 # get rid of backup statsfile
 unlink $statsfile or die "cannot unlink $statsfile $!";
@@ -110,11 +104,10 @@ unlink $statsfile or die "cannot unlink $statsfile $!";
 trigger_funcrel_stat();
 
 $sect = "post immediate, new";
-is(have_stats('database', $dboid, 0), 't', "$sect: db stats do exist");
-is(have_stats('function', $dboid, $funcoid),
-	't', "$sect: function stats do exist");
-is(have_stats('relation', $dboid, $tableoid),
-	't', "$sect: relation stats do exist");
+$stats = have_stats();
+is($stats->{database}, 't', "$sect: db stats do exist");
+is($stats->{function}, 't', "$sect: function stats do exist");
+is($stats->{relation}, 't', "$sect: relation stats do exist");
 
 # regular shutdown
 $node->stop();
@@ -129,11 +122,10 @@ $node->start;
 
 # no stats present due to invalid stats file
 $sect = "invalid_overwrite";
-is(have_stats('database', $dboid, 0), 'f', "$sect: db stats do not exist");
-is(have_stats('function', $dboid, $funcoid),
-	'f', "$sect: function stats do not exist");
-is(have_stats('relation', $dboid, $tableoid),
-	'f', "$sect: relation stats do not exist");
+$stats = have_stats();
+is($stats->{database}, 'f', "$sect: db stats do not exist");
+is($stats->{function}, 'f', "$sect: function stats do not exist");
+is($stats->{relation}, 'f', "$sect: relation stats do not exist");
 
 
 ## check invalid stats file starting with valid contents, but followed by
@@ -145,11 +137,10 @@ append_file($og_stats, "XYZ");
 $node->start;
 
 $sect = "invalid_append";
-is(have_stats('database', $dboid, 0), 'f', "$sect: db stats do not exist");
-is(have_stats('function', $dboid, $funcoid),
-	'f', "$sect: function stats do not exist");
-is(have_stats('relation', $dboid, $tableoid),
-	'f', "$sect: relation stats do not exist");
+$stats = have_stats();
+is($stats->{database}, 'f', "$sect: db stats do not exist");
+is($stats->{function}, 'f', "$sect: function stats do not exist");
+is($stats->{relation}, 'f', "$sect: relation stats do not exist");
 
 
 ## checks related to stats persistency around restarts and resets
@@ -305,12 +296,20 @@ sub trigger_funcrel_stat
     SELECT pg_stat_force_next_flush();]);
 }
 
+# Return whether there are stats for the test database, function and table.
 sub have_stats
 {
-	my ($kind, $dboid, $objid) = @_;
+	my %results;
 
-	return $node->safe_psql($connect_db,
-		"SELECT pg_stat_have_stats('$kind', $dboid, $objid)");
+	($results{database}, $results{function}, $results{relation}) = split(
+		/\|/,
+		$node->safe_psql(
+			$connect_db,
+			"SELECT pg_stat_have_stats('database', $dboid, 0),
+					pg_stat_have_stats('function', $dboid, $funcoid),
+					pg_stat_have_stats('relation', $dboid, $tableoid)"));
+
+	return \%results;
 }
 
 sub overwrite_file
@@ -337,10 +336,12 @@ sub checkpoint_stats
 {
 	my %results;
 
-	$results{count} = $node->safe_psql($connect_db,
-		"SELECT num_timed + num_requested FROM pg_stat_checkpointer");
-	$results{reset} = $node->safe_psql($connect_db,
-		"SELECT stats_reset FROM pg_stat_checkpointer");
+	($results{count}, $results{reset}) = split(
+		/\|/,
+		$node->safe_psql(
+			$connect_db,
+			"SELECT num_timed + num_requested, stats_reset FROM pg_stat_checkpointer"
+		));
 
 	return \%results;
 }
@@ -348,12 +349,11 @@ sub checkpoint_stats
 sub wal_stats
 {
 	my %results;
-	$results{records} =
-	  $node->safe_psql($connect_db, "SELECT wal_records FROM pg_stat_wal");
-	$results{bytes} =
-	  $node->safe_psql($connect_db, "SELECT wal_bytes FROM pg_stat_wal");
-	$results{reset} =
-	  $node->safe_psql($connect_db, "SELECT stats_reset FROM pg_stat_wal");
+	($results{records}, $results{bytes}, $results{reset}) = split(
+		/\|/,
+		$node->safe_psql(
+			$connect_db,
+			"SELECT wal_records, wal_bytes, stats_reset FROM pg_stat_wal"));
 
 	return \%results;
 }
@@ -363,14 +363,12 @@ sub io_stats
 	my ($context, $object, $backend_type) = @_;
 	my %results;
 
-	$results{writes} = $node->safe_psql(
-		$connect_db, qq{SELECT writes FROM pg_stat_io
+	($results{writes}, $results{reads}) = split(
+		/\|/,
+		$node->safe_psql(
+			$connect_db, qq{SELECT writes, reads FROM pg_stat_io
   WHERE context = '$context' AND object = '$object' AND
-    backend_type = '$backend_type'});
-	$results{reads} = $node->safe_psql(
-		$connect_db, qq{SELECT reads FROM pg_stat_io
-  WHERE context = '$context' AND object = '$object' AND
-    backend_type = '$backend_type'});
+    backend_type = '$backend_type'}));
 
 	return \%results;
 }
