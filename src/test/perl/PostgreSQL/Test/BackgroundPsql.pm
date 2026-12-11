@@ -61,6 +61,7 @@ use Config;
 use IPC::Run;
 use PostgreSQL::Test::Utils qw(pump_until);
 use Test::More;
+use Time::HiRes qw(usleep);
 
 =pod
 
@@ -366,6 +367,48 @@ sub query_until
 	$self->{stdout} = '';
 
 	return $ret;
+}
+
+=pod
+
+=item $session->poll_query_until($query [, $expected ])
+
+Like PostgreSQL::Test::Cluster's poll_query_until(), but runs B<$query>
+repeatedly in this session, instead of connecting for each attempt.  An error
+is only retried if the session was started without on_error_stop.  The timeout
+is restarted for each attempt.
+
+Returns 1 if successful, 0 if timed out.
+
+=cut
+
+sub poll_query_until
+{
+	my ($self, $query, $expected) = @_;
+	my $output;
+
+	$expected = 't' unless defined($expected);
+	local $self->{query_timer_restart} = 1;
+
+	for (my $attempts = 0;
+		$attempts < 10 * $PostgreSQL::Test::Utils::timeout_default;
+		$attempts++)
+	{
+		my $failed;
+
+		($output, $failed) = $self->query($query, verbose => 0);
+		return 1 if $output eq $expected && !$failed;
+
+		usleep(100_000);
+	}
+
+	diag qq(poll_query_until timed out executing this query:
+$query
+expecting this output:
+$expected
+last actual query output:
+$output);
+	return 0;
 }
 
 =pod
