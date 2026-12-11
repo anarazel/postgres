@@ -248,6 +248,11 @@ $oldnode->append_conf('postgresql.conf', 'log_statement = none');
 # wal_level as when 'make check' runs.
 $oldnode->append_conf('postgresql.conf', 'wal_level = replica');
 
+# Commit asynchronously.  A synchronous commit writes out the partially
+# filled last WAL page, which the next commit writes again.  Over the
+# regression tests that adds up to a lot of writes.
+$oldnode->append_conf('postgresql.conf', 'synchronous_commit = off');
+
 # The OID counter is 8 bytes wide, check that it is carried across the
 # test.  Older versions may not support 8-byte OIDs, so skip in this case.
 my $big_next_oid = '4295067296';    # 2^32 + 100000
