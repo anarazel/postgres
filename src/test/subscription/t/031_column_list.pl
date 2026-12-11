@@ -23,67 +23,42 @@ my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 my $offset = 0;
 
 # setup tables on both nodes
-
-# tab1: simple 1:1 replication
 $node_publisher->safe_psql(
 	'postgres', qq(
-	CREATE TABLE tab1 (a int PRIMARY KEY, "B" int, c int)
-));
+	-- tab1: simple 1:1 replication
+	CREATE TABLE tab1 (a int PRIMARY KEY, "B" int, c int);
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
-	CREATE TABLE tab1 (a int PRIMARY KEY, "B" int, c int)
-));
-
-# tab2: replication from regular to table with fewer columns
-$node_publisher->safe_psql(
-	'postgres', qq(
+	-- tab2: replication from regular to table with fewer columns
 	CREATE TABLE tab2 (a int PRIMARY KEY, b varchar, c int);
-));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
-	CREATE TABLE tab2 (a int PRIMARY KEY, b varchar)
-));
+	-- tab3: simple 1:1 replication with weird column names
+	CREATE TABLE tab3 ("a'" int PRIMARY KEY, "B" varchar, "c'" int);
 
-# tab3: simple 1:1 replication with weird column names
-$node_publisher->safe_psql(
-	'postgres', qq(
-	CREATE TABLE tab3 ("a'" int PRIMARY KEY, "B" varchar, "c'" int)
-));
-
-$node_subscriber->safe_psql(
-	'postgres', qq(
-	CREATE TABLE tab3 ("a'" int PRIMARY KEY, "c'" int)
-));
-
-# test_part: partitioned tables, with partitioning (including multi-level
-# partitioning, and fewer columns on the subscriber)
-$node_publisher->safe_psql(
-	'postgres', qq(
+	-- test_part: partitioned tables, with partitioning (including multi-level
+	-- partitioning, and fewer columns on the subscriber)
 	CREATE TABLE test_part (a int PRIMARY KEY, b text, c timestamptz) PARTITION BY LIST (a);
 	CREATE TABLE test_part_1_1 PARTITION OF test_part FOR VALUES IN (1,2,3,4,5,6);
 	CREATE TABLE test_part_2_1 PARTITION OF test_part FOR VALUES IN (7,8,9,10,11,12) PARTITION BY LIST (a);
 	CREATE TABLE test_part_2_2 PARTITION OF test_part_2_1 FOR VALUES IN (7,8,9,10);
-));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
-	CREATE TABLE test_part (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
-	CREATE TABLE test_part_1_1 PARTITION OF test_part FOR VALUES IN (1,2,3,4,5,6);
-	CREATE TABLE test_part_2_1 PARTITION OF test_part FOR VALUES IN (7,8,9,10,11,12) PARTITION BY LIST (a);
-	CREATE TABLE test_part_2_2 PARTITION OF test_part_2_1 FOR VALUES IN (7,8,9,10);
-));
-
-# tab4: table with user-defined enum types
-$node_publisher->safe_psql(
-	'postgres', qq(
+	-- tab4: table with user-defined enum types
 	CREATE TYPE test_typ AS ENUM ('blue', 'red');
 	CREATE TABLE tab4 (a INT PRIMARY KEY, b test_typ, c int, d text);
 ));
 
 $node_subscriber->safe_psql(
 	'postgres', qq(
+	CREATE TABLE tab1 (a int PRIMARY KEY, "B" int, c int);
+
+	CREATE TABLE tab2 (a int PRIMARY KEY, b varchar);
+
+	CREATE TABLE tab3 ("a'" int PRIMARY KEY, "c'" int);
+
+	CREATE TABLE test_part (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+	CREATE TABLE test_part_1_1 PARTITION OF test_part FOR VALUES IN (1,2,3,4,5,6);
+	CREATE TABLE test_part_2_1 PARTITION OF test_part FOR VALUES IN (7,8,9,10,11,12) PARTITION BY LIST (a);
+	CREATE TABLE test_part_2_2 PARTITION OF test_part_2_1 FOR VALUES IN (7,8,9,10);
+
 	CREATE TYPE test_typ AS ENUM ('blue', 'red');
 	CREATE TABLE tab4 (a INT PRIMARY KEY, b test_typ, d text);
 ));
@@ -118,23 +93,14 @@ $node_publisher->safe_psql(
 	'postgres', qq(
 	INSERT INTO tab1 VALUES (1, 2, 3);
 	INSERT INTO tab1 VALUES (4, 5, 6);
-));
 
-$node_publisher->safe_psql(
-	'postgres', qq(
 	INSERT INTO tab3 VALUES (1, 2, 3);
 	INSERT INTO tab3 VALUES (4, 5, 6);
-));
 
-$node_publisher->safe_psql(
-	'postgres', qq(
 	INSERT INTO tab4 VALUES (1, 'red', 3, 'oh my');
 	INSERT INTO tab4 VALUES (2, 'blue', 4, 'hello');
-));
 
-# replication of partitioned table
-$node_publisher->safe_psql(
-	'postgres', qq(
+	-- replication of partitioned table
 	INSERT INTO test_part VALUES (1, 'abc', '2021-07-04 12:00:00');
 	INSERT INTO test_part VALUES (2, 'bcd', '2021-07-03 11:12:13');
 	INSERT INTO test_part VALUES (7, 'abc', '2021-07-04 12:00:00');
@@ -184,23 +150,14 @@ $node_publisher->safe_psql(
 	'postgres', qq(
 	INSERT INTO tab1 VALUES (2, 3, 4);
 	INSERT INTO tab1 VALUES (5, 6, 7);
-));
 
-$node_publisher->safe_psql(
-	'postgres', qq(
 	INSERT INTO tab3 VALUES (2, 3, 4);
 	INSERT INTO tab3 VALUES (5, 6, 7);
-));
 
-$node_publisher->safe_psql(
-	'postgres', qq(
 	INSERT INTO tab4 VALUES (3, 'red', 5, 'foo');
 	INSERT INTO tab4 VALUES (4, 'blue', 6, 'bar');
-));
 
-# replication of partitioned table
-$node_publisher->safe_psql(
-	'postgres', qq(
+	-- replication of partitioned table
 	INSERT INTO test_part VALUES (3, 'xxx', '2022-02-01 10:00:00');
 	INSERT INTO test_part VALUES (4, 'yyy', '2022-03-02 15:12:13');
 	INSERT INTO test_part VALUES (9, 'zzz', '2022-04-03 21:00:00');
@@ -251,30 +208,25 @@ is( $result, qq(1|abc
 # in the column list and other
 
 # tab1: update of replicated column
-$node_publisher->safe_psql('postgres',
-	qq(UPDATE tab1 SET "B" = 2 * "B" where a = 1));
+$node_publisher->safe_psql(
+	'postgres', qq(
+	UPDATE tab1 SET "B" = 2 * "B" where a = 1;
 
-# tab1: update of non-replicated column
-$node_publisher->safe_psql('postgres',
-	qq(UPDATE tab1 SET c = 2*c where a = 4));
+	-- tab1: update of non-replicated column
+	UPDATE tab1 SET c = 2*c where a = 4;
 
-# tab3: update of non-replicated
-$node_publisher->safe_psql('postgres',
-	qq(UPDATE tab3 SET "B" = "B" || ' updated' where "a'" = 4));
+	-- tab3: update of non-replicated
+	UPDATE tab3 SET "B" = "B" || ' updated' where "a'" = 4;
 
-# tab3: update of replicated column
-$node_publisher->safe_psql('postgres',
-	qq(UPDATE tab3 SET "c'" = 2 * "c'" where "a'" = 1));
+	-- tab3: update of replicated column
+	UPDATE tab3 SET "c'" = 2 * "c'" where "a'" = 1;
 
-# tab4
-$node_publisher->safe_psql('postgres',
-	qq(UPDATE tab4 SET b = 'blue', c = c * 2, d = d || ' updated' where a = 1)
-);
+	-- tab4
+	UPDATE tab4 SET b = 'blue', c = c * 2, d = d || ' updated' where a = 1;
 
-# tab4
-$node_publisher->safe_psql('postgres',
-	qq(UPDATE tab4 SET b = 'red', c = c * 2, d = d || ' updated' where a = 2)
-);
+	-- tab4
+	UPDATE tab4 SET b = 'red', c = c * 2, d = d || ' updated' where a = 2;
+));
 
 # wait for the replication to catch up, and check the UPDATE results got
 # replicated correctly, with the right column list
@@ -311,10 +263,9 @@ is( $result, qq(1|blue|oh my updated
 $node_publisher->safe_psql(
 	'postgres', qq(
 	INSERT INTO tab2 VALUES (1, 'abc', 3);
-));
 
-$node_publisher->safe_psql('postgres',
-	"ALTER PUBLICATION pub1 ADD TABLE tab2 (a, b)");
+	ALTER PUBLICATION pub1 ADD TABLE tab2 (a, b);
+));
 
 $node_subscriber->safe_psql('postgres',
 	"ALTER SUBSCRIPTION sub1 REFRESH PUBLICATION");
@@ -366,12 +317,9 @@ $node_publisher->safe_psql(
 $node_subscriber->safe_psql(
 	'postgres', qq(
 	CREATE TABLE tab5 (a int PRIMARY KEY, b int, d int);
-));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
 	DROP SUBSCRIPTION sub1;
-	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub2, pub3
+	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub2, pub3;
 ));
 
 $node_subscriber->wait_for_subscription_sync($node_publisher, 'sub1');
@@ -408,12 +356,9 @@ $node_publisher->safe_psql(
 $node_subscriber->safe_psql(
 	'postgres', qq(
 	CREATE TABLE tab6 (a int PRIMARY KEY, b int, c int, d int);
-));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
 	DROP SUBSCRIPTION sub1;
-	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub4
+	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub4;
 ));
 
 $node_subscriber->wait_for_subscription_sync;
@@ -446,11 +391,8 @@ $node_subscriber->safe_psql(
 	'postgres', qq(
 	ALTER TABLE tab6 DROP CONSTRAINT tab6_pkey;
 	ALTER TABLE tab6 ADD PRIMARY KEY (b);
-));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
-	ALTER SUBSCRIPTION sub1 REFRESH PUBLICATION
+	ALTER SUBSCRIPTION sub1 REFRESH PUBLICATION;
 ));
 
 $node_subscriber->wait_for_subscription_sync;
@@ -485,12 +427,9 @@ $node_publisher->safe_psql(
 $node_subscriber->safe_psql(
 	'postgres', qq(
 	CREATE TABLE tab7 (a int PRIMARY KEY, b int, c int, d int);
-));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
 	DROP SUBSCRIPTION sub1;
-	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub5
+	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub5;
 ));
 
 $node_subscriber->wait_for_subscription_sync;
@@ -513,10 +452,7 @@ $node_publisher->safe_psql(
 	'postgres', qq(
 	ALTER TABLE tab7 DROP CONSTRAINT tab7_pkey;
 	ALTER TABLE tab7 ADD PRIMARY KEY (a, b);
-));
 
-$node_publisher->safe_psql(
-	'postgres', qq(
 	INSERT INTO tab7 VALUES (3, 55, 666, 7777);
 	UPDATE tab7 SET b = b * 2, c = c * 3, d = d * 4;
 ));
@@ -541,10 +477,6 @@ $node_publisher->safe_psql(
 	ALTER TABLE tab7 ADD PRIMARY KEY (b, a);
 	UPDATE tab7 SET b = b * 2, c = c * 3, d = d * 4;
 	DELETE FROM tab7 WHERE a = 1;
-));
-
-$node_publisher->safe_psql(
-	'postgres', qq(
 ));
 
 $node_publisher->wait_for_catchup('sub1');
@@ -875,10 +807,7 @@ $node_publisher->safe_psql(
 	'postgres', qq(
 	DROP TABLE tab1, tab2, tab3, tab4, tab5, tab6, tab7,
 			   test_part, test_part_a, test_part_b, test_part_c, test_part_d;
-));
 
-$node_publisher->safe_psql(
-	'postgres', qq(
 	CREATE TABLE test_mix_2 (a int PRIMARY KEY, b int, c int);
 	CREATE PUBLICATION pub_mix_3 FOR TABLE test_mix_2 (a, b, c);
 	CREATE PUBLICATION pub_mix_4 FOR ALL TABLES;
@@ -1223,10 +1152,7 @@ $node_subscriber->safe_psql(
 	'postgres', qq(
 	DROP SUBSCRIPTION sub1;
 	CREATE TABLE test_mix_4 (a int PRIMARY KEY, b int, c int, d int);
-));
 
-$node_subscriber->safe_psql(
-	'postgres', qq(
 	CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub_mix_7, pub_mix_8;
 ));
 
