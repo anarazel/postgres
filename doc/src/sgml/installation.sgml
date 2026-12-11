@@ -1526,9 +1526,7 @@ build-postgresql:
          is suitable for most situations; but other values may be useful
          in special cases.
          The value must be a power of 2 between 1 and 64 (kilobytes).
-         Note that changing this value breaks on-disk database compatibility,
-         meaning you cannot use <command>pg_upgrade</command> to upgrade to
-         a build with a different WAL block size.
+         Note that changing this value breaks on-disk database compatibility.
         </para>
        </listitem>
       </varlistentry>
