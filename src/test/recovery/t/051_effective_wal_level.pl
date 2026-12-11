@@ -350,7 +350,12 @@ test_wal_level($standby3, "replica|logical",
 # if wal_level got decreased to 'replica'.
 $primary->adjust_conf('postgresql.conf', 'wal_level', 'replica');
 $primary->restart;
-$primary->wait_for_replay_catchup($standby3);
+
+# The primary isn't restarted anymore.  A session on it serves the catchup
+# helpers, while the checks of effective_wal_level keep connecting anew.
+my $primary_psql = $primary->background_psql('postgres');
+
+$primary->wait_for_replay_catchup($standby3, undef, session => $primary_psql);
 
 # Verify that the effective_wal_level remains 'logical' on both nodes
 test_wal_level($primary, "replica|logical",
@@ -385,13 +390,15 @@ if (   $ENV{enable_injection_points} eq 'yes'
 	$standby4->start;
 
 	# Both servers have one logical slot.
-	$primary->wait_for_replay_catchup($standby4);
+	$primary->wait_for_replay_catchup($standby4, undef,
+		session => $primary_psql);
 	$standby4->create_logical_slot_on_standby($primary, 'standby4_slot',
 		'postgres');
 
 	# Enable and attach the injection point on the standby4.
 	$primary->safe_psql('postgres', 'create extension injection_points');
-	$primary->wait_for_replay_catchup($standby4);
+	$primary->wait_for_replay_catchup($standby4, undef,
+		session => $primary_psql);
 	$standby4->safe_psql('postgres',
 		qq[select injection_points_attach('startup-logical-decoding-status-change-end-of-recovery', 'wait');]
 	);
@@ -659,6 +666,7 @@ primary_conninfo = '$connstr dbname=postgres'
 hot_standby_feedback = on
 ]);
 	$standby5->start;
+	my $standby5_psql = $standby5->background_psql('postgres');
 
 	# Test that slot synchronization doesn't persist a slot whose remote
 	# slot information was fetched before a deactivation was replayed.
@@ -671,7 +679,10 @@ hot_standby_feedback = on
 	$primary->safe_psql('postgres',
 		qq[select pg_create_logical_replication_slot('sync_slot', 'test_decoding', false, false, true)]
 	);
-	$primary->wait_for_replay_catchup($standby5);
+	$primary->wait_for_replay_catchup(
+		$standby5, undef,
+		session => $primary_psql,
+		standby_session => $standby5_psql);
 	test_wal_level($standby5, "replica|logical",
 		"logical decoding got activated on standby5");
 
@@ -697,7 +708,10 @@ select pg_sync_replication_slots();
 	$primary->safe_psql('postgres',
 		qq[select pg_drop_replication_slot('sync_slot')]);
 	wait_for_logical_decoding_disabled($primary);
-	$primary->wait_for_replay_catchup($standby5);
+	$primary->wait_for_replay_catchup(
+		$standby5, undef,
+		session => $primary_psql,
+		standby_session => $standby5_psql);
 	test_wal_level($standby5, "replica|replica",
 		"logical decoding got deactivated on standby5");
 
@@ -722,7 +736,10 @@ select pg_sync_replication_slots();
 	$primary->safe_psql('postgres',
 		qq[select pg_create_logical_replication_slot('sync_slot', 'test_decoding', false, false, true)]
 	);
-	$primary->wait_for_replay_catchup($standby5);
+	$primary->wait_for_replay_catchup(
+		$standby5, undef,
+		session => $primary_psql,
+		standby_session => $standby5_psql);
 	test_wal_level($standby5, "replica|logical",
 		"logical decoding got activated on standby5 for the re-creation test"
 	);
@@ -752,7 +769,10 @@ select pg_sync_replication_slots();
 	my $restart_lsn = $primary->safe_psql('postgres',
 		qq[select restart_lsn from pg_replication_slots where slot_name = 'sync_slot']
 	);
-	$primary->wait_for_replay_catchup($standby5);
+	$primary->wait_for_replay_catchup(
+		$standby5, undef,
+		session => $primary_psql,
+		standby_session => $standby5_psql);
 	test_wal_level($standby5, "replica|logical",
 		"logical decoding got deactivated and activated again on standby5");
 
@@ -782,7 +802,10 @@ select injection_points_wakeup('replication-slot-create-begin');
 select pg_create_logical_replication_slot('test_slot4', 'test_decoding');
 select pg_drop_replication_slot('sync_slot');
 ]);
-	$primary->wait_for_replay_catchup($standby5);
+	$primary->wait_for_replay_catchup(
+		$standby5, undef,
+		session => $primary_psql,
+		standby_session => $standby5_psql);
 	quit_and_wait($standby5, $psql_sync_slot, $psql_sync_slot_pid);
 
 	# The slot created on retry may or may not have been persisted by the
@@ -793,7 +816,10 @@ select pg_drop_replication_slot('sync_slot');
 	$primary->safe_psql('postgres',
 		qq[select pg_drop_replication_slot('test_slot4')]);
 	wait_for_logical_decoding_disabled($primary);
-	$primary->wait_for_replay_catchup($standby5);
+	$primary->wait_for_replay_catchup(
+		$standby5, undef,
+		session => $primary_psql,
+		standby_session => $standby5_psql);
 	is( $standby5->safe_psql(
 			'postgres', qq[select count(*) from pg_replication_slots]),
 		'0',
@@ -808,7 +834,10 @@ select pg_drop_replication_slot('sync_slot');
 	$primary->safe_psql('postgres',
 		qq[select pg_create_logical_replication_slot('test_slot3', 'test_decoding')]
 	);
-	$primary->wait_for_replay_catchup($standby5);
+	$primary->wait_for_replay_catchup(
+		$standby5, undef,
+		session => $primary_psql,
+		standby_session => $standby5_psql);
 	test_wal_level($standby5, "replica|logical",
 		"logical decoding got activated again on standby5");
 
@@ -875,6 +904,7 @@ select pg_create_logical_replication_slot('standby5_slot', 'test_decoding');
 	test_wal_level($standby5, "replica|logical",
 		"logical decoding got activated on the promoted standby5 after retry"
 	);
+	$standby5_psql->quit;
 	$standby5->stop;
 
 	# Test that logical slot creation during end-of-recovery activation does
@@ -891,7 +921,8 @@ select pg_create_logical_replication_slot('standby5_slot', 'test_decoding');
 	$standby6->init_from_backup($primary, 'my_backup', has_streaming => 1);
 	$standby6->append_conf('postgresql.conf', qq[wal_level = 'logical']);
 	$standby6->start;
-	$primary->wait_for_replay_catchup($standby6);
+	$primary->wait_for_replay_catchup($standby6, undef,
+		session => $primary_psql);
 
 	# Promote standby6 without waiting and pause the startup process right
 	# after it enables logical decoding and writes the status-change record,
@@ -936,6 +967,7 @@ select injection_points_wakeup('startup-logical-decoding-status-change-end-of-re
 	$standby6->stop;
 }
 
+$primary_psql->quit;
 $primary->stop;
 
 done_testing();
