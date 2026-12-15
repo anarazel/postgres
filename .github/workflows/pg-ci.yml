@@ -380,7 +380,7 @@ jobs:
         id: resmon
         background: true
         continue-on-error: true
-        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop --process-io 5
+        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop --process-io 2
 
       # By using a shell that includes su, the run commands themselves get
       # simpler. As there are quite a few commands that need to use su...
@@ -1054,12 +1054,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force ci-summary | Out-Null
-          & {
-            Get-Service wuauserv, UsoSvc, WaaSMedicSvc, WinDefend -ErrorAction SilentlyContinue |
-              Format-Table -AutoSize Name, Status, StartType
-            Get-MpComputerStatus |
-              Format-List AMProductVersion, AMEngineVersion, AntivirusSignatureVersion, AMRunningMode, RealTimeProtectionEnabled
-          } | Out-String -Width 300 | Tee-Object -FilePath ci-summary/windows-update-start.txt
+          [ordered]@{
+            time = (Get-Date).ToUniversalTime().ToString('o')
+            boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+            services = @(Get-Service wuauserv, UsoSvc, WaaSMedicSvc, WinDefend -ErrorAction SilentlyContinue |
+              ForEach-Object { [ordered]@{name = $_.Name; status = "$($_.Status)"; start_type = "$($_.StartType)"} })
+            defender = Get-MpComputerStatus |
+              Select-Object * -ExcludeProperty Cim*, PSComputerName
+            defender_preferences = Get-MpPreference |
+              Select-Object * -ExcludeProperty Cim*, PSComputerName
+          } | ConvertTo-Json -Depth 4 | Tee-Object -FilePath ci-summary/windows-update-start.json
 
       - name: Sysinfo
         run: |
@@ -1232,39 +1236,52 @@ jobs:
         shell: pwsh
         run: |
           $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-          $time = @{n = 'UTC'; e = { $_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss') }}
-          function Show-Events($filter, $match) {
+          function Get-Events($filter, $match) {
             Get-WinEvent -FilterHashtable ($filter + @{StartTime = $boot}) -ErrorAction SilentlyContinue |
               Where-Object { -not $match -or $_.Message -match $match } |
-              Sort-Object TimeCreated |
-              Format-Table -Wrap -AutoSize $time, Id, Message
+              ForEach-Object {
+                [ordered]@{
+                  time = $_.TimeCreated.ToUniversalTime().ToString('o')
+                  log = $_.LogName
+                  id = $_.Id
+                  message = "$($_.Message)".Trim()
+                }
+              }
           }
-          & {
-            "booted at $($boot.ToUniversalTime().ToString('HH:mm:ss')) UTC"
-            Get-Service wuauserv, UsoSvc, WaaSMedicSvc, WinDefend -ErrorAction SilentlyContinue |
-              Format-Table -AutoSize Name, Status, StartType
-            Get-MpComputerStatus |
-              Format-List AMProductVersion, AMEngineVersion, AntivirusSignatureVersion
-            '== Scheduled tasks run since boot'
-            Get-ScheduledTask |
+          $state = [ordered]@{
+            time = (Get-Date).ToUniversalTime().ToString('o')
+            boot = $boot.ToUniversalTime().ToString('o')
+            services = @(Get-Service wuauserv, UsoSvc, WaaSMedicSvc, WinDefend -ErrorAction SilentlyContinue |
+              ForEach-Object { [ordered]@{name = $_.Name; status = "$($_.Status)"; start_type = "$($_.StartType)"} })
+            defender = Get-MpComputerStatus |
+              Select-Object * -ExcludeProperty Cim*, PSComputerName
+            defender_preferences = Get-MpPreference |
+              Select-Object * -ExcludeProperty Cim*, PSComputerName
+            # Windows Update and Defender scheduled tasks that ran since boot
+            tasks = @(Get-ScheduledTask |
               Where-Object { $_.TaskPath -match 'WindowsUpdate|UpdateOrchestrator|Windows Defender|WaaSMedic' } |
               ForEach-Object {
                 $info = $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
                 if ($info -and $info.LastRunTime -gt $boot) {
-                  [pscustomobject]@{
-                    Task = $_.TaskPath + $_.TaskName
-                    UTC = $info.LastRunTime.ToUniversalTime().ToString('HH:mm:ss')
-                    Result = $info.LastTaskResult
+                  [ordered]@{
+                    task = $_.TaskPath + $_.TaskName
+                    last_run = $info.LastRunTime.ToUniversalTime().ToString('o')
+                    result = $info.LastTaskResult
                   }
                 }
-              } | Format-Table -AutoSize
-            '== Windows Update client'
-            Show-Events @{LogName = 'Microsoft-Windows-WindowsUpdateClient/Operational'}
-            '== Defender'
-            Show-Events @{LogName = 'Microsoft-Windows-Windows Defender/Operational'}
-            '== Services'
-            Show-Events @{LogName = 'System'; ProviderName = 'Service Control Manager'} 'Update|Defender|Antivirus|Medic|Orchestrator'
-          } | Out-String -Width 300 | Tee-Object -FilePath ci-summary/windows-update-events.txt
+              })
+            events = @(@(
+                Get-Events @{LogName = 'Microsoft-Windows-WindowsUpdateClient/Operational'}
+                Get-Events @{LogName = 'Microsoft-Windows-Windows Defender/Operational'}
+                Get-Events @{LogName = 'System'; ProviderName = 'Service Control Manager'} 'Update|Defender|Antivirus|Medic|Orchestrator'
+              ) | Sort-Object { $_.time })
+          }
+          $state | ConvertTo-Json -Depth 4 | Set-Content -Path ci-summary/windows-update-events.json
+          # a readable version for the log
+          $state.services | ForEach-Object { '{0}: {1}, {2}' -f $_.name, $_.status, $_.start_type }
+          $state.tasks | ForEach-Object { '{0} task {1}' -f $_.last_run.Substring(11, 8), $_.task }
+          $state.events | Where-Object { $_.id -ne 5007 } |
+            ForEach-Object { '{0} {1,5} {2}' -f $_.time.Substring(11, 8), $_.id, ($_.message -split "`r?`n")[0] }
 
       - *job_summary_step
       - *upload_job_summary_step
@@ -1319,7 +1336,7 @@ jobs:
         background: true
         continue-on-error: true
         shell: pwsh
-        run: python src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop --process-io 5
+        run: python src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop --process-io 2
 
       - *windows_update_state_step
 
