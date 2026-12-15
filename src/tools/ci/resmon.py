@@ -20,6 +20,7 @@
 import argparse
 import csv
 import os
+import re
 import sys
 import time
 
@@ -115,7 +116,29 @@ def stop(args):
     open(args.stop_file, 'w').close()
 
 
+def test_lanes(tests):
+    """Assign each test, a dict with 'start' and 'duration', to the first lane
+    that is free when it starts, as (lane, test) pairs, and return them with
+    the number of lanes.  meson doesn't record which of its concurrently
+    running tests' slots ran a test, this reconstructs them."""
+    ends = []
+    lanes = []
+    for t in sorted(tests, key=lambda t: t['start']):
+        end = t['start'] + (t['duration'] or 0)
+        for lane, e in enumerate(ends):
+            # timestamps are rounded, allow for a little overlap
+            if e <= t['start'] + 0.01:
+                ends[lane] = end
+                break
+        else:
+            lane = len(ends)
+            ends.append(end)
+        lanes.append((lane, t))
+    return lanes, len(ends)
+
+
 def plot(args):
+    import html
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -137,47 +160,89 @@ def plot(args):
     # a bar below the other plots.
     phases = getattr(args, 'phases', None)
 
-    nplots = 4 if have_disk else 3
-    fig, axes = plt.subplots(
-        nplots + (1 if phases else 0), 1, sharex=True,
-        figsize=(12, 3 * nplots + (0.6 if phases else 0)),
-        gridspec_kw={'height_ratios': [5] * nplots + ([1] if phases else [])})
+    # Optional tests run during the recording, dicts with 'test', 'start'
+    # (epoch time), 'duration', 'result' and 'failed', shown below the CPU
+    # usage, one lane per concurrently running test.
+    tests = [t for t in getattr(args, 'tests', None) or []
+             if t.get('start') is not None]
+    lanes, nlanes = test_lanes(tests)
+
+    # name and height of each plot, 5 corresponding to 3 inches
+    layout = [('cpu', 5)]
+    if nlanes:
+        layout.append(('tests', max(2, 0.5 * nlanes)))
+    layout += [('mem', 5), ('procs', 5)]
+    if have_disk:
+        layout.append(('disk', 5))
+    if phases:
+        layout.append(('phases', 1))
+    fig, axlist = plt.subplots(
+        len(layout), 1, sharex=True,
+        figsize=(12, 0.6 * sum(h for name, h in layout)),
+        gridspec_kw={'height_ratios': [h for name, h in layout]})
+    ax = dict(zip((name for name, h in layout), axlist))
 
     for k in cpu:
         if k == 'cpu_idle':
             continue
         r = rate(k)
         if max(r) > 0.01 * max(total):
-            axes[0].plot(t, [100 * v / tot for v, tot in zip(r, total)],
+            ax['cpu'].plot(t, [100 * v / tot for v, tot in zip(r, total)],
                          label=k[4:])
     # Plot idle time on top, to show how much CPU is unused, without having
     # to add up the other lines.
-    axes[0].plot(t, [100 * v / tot for v, tot in zip(rate('cpu_idle'), total)],
+    ax['cpu'].plot(t, [100 * v / tot for v, tot in zip(rate('cpu_idle'), total)],
                  color='black', ls='--', lw=0.8, label='idle')
-    axes[0].set_ylim(0, 100)
-    axes[0].set_ylabel('% of all CPUs')
-    axes[0].legend(loc='upper left')
+    ax['cpu'].set_ylim(0, 100)
+    ax['cpu'].set_ylabel('% of all CPUs')
+    ax['cpu'].legend(loc='upper left')
 
-    axes[1].plot([r['t'] for r in rows], [r['mem_used'] / 1e9 for r in rows],
+    ax['mem'].plot([r['t'] for r in rows], [r['mem_used'] / 1e9 for r in rows],
                  label='used')
-    axes[1].plot([r['t'] for r in rows],
-                 [r['mem_available'] / 1e9 for r in rows], label='available')
-    axes[1].set_ylabel('memory GB')
-    axes[1].legend(loc='upper left')
+    ax['mem'].plot([r['t'] for r in rows],
+                   [r['mem_available'] / 1e9 for r in rows], label='available')
+    ax['mem'].set_ylabel('memory GB')
+    ax['mem'].legend(loc='upper left')
     if 'mem_dirty' in rows[0]:
-        ax = axes[1].twinx()
-        ax.plot([r['t'] for r in rows], [r['mem_dirty'] / 1e6 for r in rows],
-                color='tab:red', ls='--', label='dirty')
-        ax.set_ylabel('dirty MB', color='tab:red')
+        dax = ax['mem'].twinx()
+        dax.plot([r['t'] for r in rows], [r['mem_dirty'] / 1e6 for r in rows],
+                 color='tab:red', ls='--', label='dirty')
+        dax.set_ylabel('dirty MB', color='tab:red')
 
-    axes[2].plot([r['t'] for r in rows], [r['processes'] for r in rows])
-    axes[2].set_ylabel('processes')
+    ax['procs'].plot([r['t'] for r in rows], [r['processes'] for r in rows])
+    ax['procs'].set_ylabel('processes')
+
+    # The SVG version shows the name and details of each test when hovering
+    # over its bar, with these titles.
+    titles = {}
+    test_labels = []
+    if nlanes:
+        tax = ax['tests']
+        t0 = rows[0]['time'] - rows[0]['t']
+        end = rows[-1]['t']
+        for n, (lane, test) in enumerate(lanes):
+            s = test['start'] - t0
+            d = test['duration'] or 0
+            # alternate shades, to tell adjacent tests apart
+            color = 'tab:red' if test['failed'] else \
+                ('#4878cf' if n % 2 else '#98b3e0')
+            bar = tax.barh(lane, d, left=s, height=0.8, lw=0, color=color)[0]
+            gid = 'test-{}'.format(n)
+            bar.set_gid(gid)
+            titles[gid] = '{}: {:.1f}s, {}, {:.0f}s to {:.0f}s'.format(
+                test['test'], d, test['result'], s, s + d)
+            if d >= 0.003 * end:
+                test_labels.append((tax.text(s + d / 2, lane, test['test'].split('/')[-1],
+                                        ha='center', va='center', fontsize=6), bar))
+        tax.set_ylim(nlanes - 0.5, -0.5)
+        tax.set_yticks([])
+        tax.set_ylabel('tests')
 
     if phases:
         # seconds since the start of the recording
         t0 = rows[0]['time'] - rows[0]['t']
         end = rows[-1]['t']
-        pax = axes[-1]
+        pax = ax['phases']
         seen = {}
         for name, s0, s1 in phases:
             s0, s1 = max(s0 - t0, 0), min(s1 - t0, end)
@@ -198,26 +263,46 @@ def plot(args):
                    loc='lower center', ncol=len(seen), frameon=False)
 
     if have_disk:
-        ax = axes[3].twinx()
+        gbax = ax['disk'].twinx()
         tt = [r['t'] for r in rows]
         for k, color, label in (('disk_read_bytes', 'tab:blue', 'read'),
                                 ('disk_write_bytes', 'tab:orange', 'write')):
-            axes[3].plot(t, rate(k, 1e6), color=color, label=label + ' MB/s')
-            ax.plot(tt, [(r[k] - rows[0][k]) / 1e9 for r in rows],
-                    color=color, ls='--', label=label + ' total GB')
-        axes[3].set_ylabel('disk MB/s')
-        ax.set_ylabel('total GB (dashed)')
-        handles, labels = axes[3].get_legend_handles_labels()
-        h2, l2 = ax.get_legend_handles_labels()
-        axes[3].legend(handles + h2, labels + l2, loc='upper left', ncol=2)
+            ax['disk'].plot(t, rate(k, 1e6), color=color, label=label + ' MB/s')
+            gbax.plot(tt, [(r[k] - rows[0][k]) / 1e9 for r in rows],
+                      color=color, ls='--', label=label + ' total GB')
+        ax['disk'].set_ylabel('disk MB/s')
+        gbax.set_ylabel('total GB (dashed)')
+        handles, labels = ax['disk'].get_legend_handles_labels()
+        h2, l2 = gbax.get_legend_handles_labels()
+        ax['disk'].legend(handles + h2, labels + l2, loc='upper left', ncol=2)
 
-    axes[-1].set_xlabel('seconds')
+    axlist[-1].set_xlabel('seconds')
     fig.tight_layout(rect=(0, 0.03 if phases else 0, 1, 1))
+    # Only keep the names of tests that fit into their bar, or else their
+    # number, e.g. "058" for "058_shutdown_crash_restart"
+    renderer = fig.canvas.get_renderer()
+    for label, bar in test_labels:
+        width = bar.get_window_extent(renderer).width - 4
+        if label.get_window_extent(renderer).width <= width:
+            continue
+        label.set_text(label.get_text().split('_')[0])
+        if label.get_window_extent(renderer).width > width:
+            label.remove()
     fig.savefig(args.png, dpi=100)
     if getattr(args, 'svg', None):
         # store text as text, which is considerably smaller
         with matplotlib.rc_context({'svg.fonttype': 'none'}):
             fig.savefig(args.svg)
+        if titles:
+            with open(args.svg, encoding='utf-8') as f:
+                svg = f.read()
+            # replace the ids, which would not be unique in a page showing
+            # several plots
+            svg = re.sub(r'<g id="(test-\d+)">',
+                         lambda m: '<g><title>{}</title>'.format(
+                             html.escape(titles[m.group(1)])), svg)
+            with open(args.svg, 'w', encoding='utf-8') as f:
+                f.write(svg)
 
 
 def main():

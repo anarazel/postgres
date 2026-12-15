@@ -92,7 +92,8 @@ with the job and step timings from the GitHub API, using
 "src/tools/ci/gha_summary.py run", and plots the recorded resource usage.
 It also uploads summary.html, a self-contained version of the summary that
 includes the plots and the runtime of each test in each job, and links to it
-from the run's summary page.
+from the run's summary page.  The resource usage plot of each job shows which
+tests ran when, hovering over a test shows its name.
 
 
 Controlling which runners CI uses
