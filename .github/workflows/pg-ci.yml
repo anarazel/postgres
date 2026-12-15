@@ -954,6 +954,21 @@ jobs:
 
       - *resmon_stop_step
       - wait: resmon
+
+      # Writing a large core file can stall the machine.  List the core
+      # files even if the tests succeeded, with the times their writing
+      # started and ended, and the program they are from.
+      - name: List core files
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          mkdir -p ci-summary
+          find "$HOME/cores" -type f | sort | while read -r core; do
+            TZ=UTC stat -t '%H:%M:%S' -f '%N: %z bytes, written %SB - %Sm UTC' "$core"
+            lldb -c "$core" --batch -o 'target list' | grep 'target #0'
+          done | tee ci-summary/cores.txt
+
       - *job_summary_step
       - *upload_job_summary_step
 
