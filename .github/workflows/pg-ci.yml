@@ -1130,16 +1130,20 @@ jobs:
           echo ::endgroup::
 
           # Install IPC::Run.
-          # - recommends_policy=0 keeps cpan from pulling in IO::Tty / IO::Pty,
-          #   which don't build on Windows ("This module requires a POSIX
-          #   compliant system to work").
+          # - Use cpanm, which installs the given distribution directly.
+          #   Strawberry Perl's cpan first builds a CPAN::SQLite database of
+          #   CPAN's index, which takes 15 to 25 seconds.
+          # - cpanm doesn't install recommended modules, like IO::Tty /
+          #   IO::Pty, which don't build on Windows ("This module requires a
+          #   POSIX compliant system to work").
+          # - --from makes cpanm use https, its default mirror URL is http.
           # - Pin to NJM/IPC-Run-20250809.0 because TODDR/IPC-Run-20260322.0
           #   broke postgres tap tests on Windows (changed pipe stdio
           #   handling). See upstream pg-vm-images commit ff5238afa3 and
           #   the thread at
           #   https://postgr.es/m/CAN55FZ06xanSbJdHe-CurjX_qNuBWZDEvS1kAk36L38YCtZXnw%40mail.gmail.com
           echo ::group::cpan_ipc_run
-          "o conf recommends_policy 0`no conf commit`nnotest install NJM/IPC-Run-20250809.0.tar.gz" | cpan
+          cpanm --from https://www.cpan.org/ --notest NJM/IPC-Run-20250809.0.tar.gz
           if (!$?) { throw 'cmdfail' }
           perl -mIPC::Run -e 1
           if (!$?) { throw 'cmdfail' }
