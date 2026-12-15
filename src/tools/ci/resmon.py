@@ -265,13 +265,16 @@ def plot(args):
     if have_disk:
         gbax = ax['disk'].twinx()
         tt = [r['t'] for r in rows]
+        # The counters count from boot, so the totals include the I/O before
+        # the recording started, e.g. while the machine waited for the job.
         for k, color, label in (('disk_read_bytes', 'tab:blue', 'read'),
                                 ('disk_write_bytes', 'tab:orange', 'write')):
             ax['disk'].plot(t, rate(k, 1e6), color=color, label=label + ' MB/s')
-            gbax.plot(tt, [(r[k] - rows[0][k]) / 1e9 for r in rows],
-                      color=color, ls='--', label=label + ' total GB')
+            gbax.plot(tt, [r[k] / 1e9 for r in rows],
+                      color=color, ls='--', label=label + ' GB since boot')
         ax['disk'].set_ylabel('disk MB/s')
-        gbax.set_ylabel('total GB (dashed)')
+        gbax.set_ylabel('GB since boot (dashed)')
+        gbax.set_ylim(bottom=0)
         handles, labels = ax['disk'].get_legend_handles_labels()
         h2, l2 = gbax.get_legend_handles_labels()
         ax['disk'].legend(handles + h2, labels + l2, loc='upper left', ncol=2)
