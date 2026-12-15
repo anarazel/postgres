@@ -1143,6 +1143,11 @@ jobs:
           if (!$?) { throw 'cmdfail' }
           perl -mIPC::Run -e 1
           if (!$?) { throw 'cmdfail' }
+          # TESTING: don't make IPC::Run's temp files write-through
+          perl src/tools/ci/patch_ipc_run.pl
+          if (!$?) { throw 'cmdfail' }
+          perl -MIPC::Run -MIPC::Run::Win32IO -e 'my $f = IPC::Run::Win32IO::temp_file_flags(); printf(qq(temp_file_flags: 0x%x\n), $f); exit($f & 0x80000000 ? 1 : 0)'
+          if (!$?) { throw 'cmdfail' }
           echo ::endgroup::
 
       - &window_setup_hosts_step
@@ -1307,6 +1312,9 @@ jobs:
           echo ::group::cpan_ipc_run
           (echo; echo o conf recommends_policy 0; echo notest install NJM/IPC-Run-20250809.0.tar.gz) | cpan
           perl -mIPC::Run -e 1
+          # TESTING: don't make IPC::Run's temp files write-through
+          perl src/tools/ci/patch_ipc_run.pl
+          perl -MIPC::Run -MIPC::Run::Win32IO -e 'my $f = IPC::Run::Win32IO::temp_file_flags(); printf(qq(temp_file_flags: 0x%x\n), $f); exit($f & 0x80000000 ? 1 : 0)'
           echo ::endgroup::
 
       - *windows_setup_socket_dir_step
