@@ -380,7 +380,7 @@ jobs:
         id: resmon
         background: true
         continue-on-error: true
-        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop
+        run: ${{ case(runner.os == 'Windows', 'python', 'python3') }} src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop --process-io 5
 
       # By using a shell that includes su, the run commands themselves get
       # simpler. As there are quite a few commands that need to use su...
@@ -1262,7 +1262,7 @@ jobs:
         background: true
         continue-on-error: true
         shell: pwsh
-        run: python src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop
+        run: python src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop --process-io 5
 
       # The pre-existing msys install is on C:\, often a rather slow system
       # disk, whereas the workspace is often on a faster, ephemeral disk.
