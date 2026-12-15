@@ -252,13 +252,14 @@ RestoreArchivedFile(char *path, const char *xlogfname,
 	 * system() ignores SIGINT and SIGQUIT while waiting; if we see one of
 	 * those it's a good bet we should have gotten it too.
 	 *
-	 * On SIGTERM, assume we have received a fast shutdown request, and exit
-	 * cleanly. It's pure chance whether we receive the SIGTERM first, or the
-	 * child process. If we receive it first, the signal handler will call
-	 * proc_exit, otherwise we do it here. If we or the child process received
-	 * SIGTERM for any other reason than a fast shutdown request, postmaster
-	 * will perform an immediate shutdown when it sees us exiting
-	 * unexpectedly.
+	 * On SIGTERM, assume we have received a shutdown request, or are being
+	 * terminated after a crash, and exit cleanly. The postmaster sends
+	 * SIGTERM to our whole process group in both cases. It's pure chance
+	 * whether we receive the SIGTERM first, or the child process. If we
+	 * receive it first, the signal handler will call proc_exit, otherwise we
+	 * do it here. If we or the child process received SIGTERM for any other
+	 * reason, postmaster will perform an immediate shutdown when it sees us
+	 * exiting unexpectedly.
 	 *
 	 * We treat hard shell errors such as "command not found" as fatal, too.
 	 */

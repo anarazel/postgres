@@ -3499,9 +3499,17 @@ pm_signame(int signal)
  * On systems that have setsid(), each child process sets itself up as a
  * process group leader.  For signals that are generally interpreted in the
  * appropriate fashion, we signal the entire process group not just the
- * direct child process.  This allows us to, for example, SIGQUIT a blocked
- * archive_recovery script, or SIGINT a script being run by a backend via
+ * direct child process.  This allows us to, for example, terminate a blocked
+ * restore_command script, or SIGINT a script being run by a backend via
  * system().
+ *
+ * Instead of SIGQUIT and SIGABRT, the process group gets SIGTERM.  The
+ * default action of those signals is to dump core, which can take long, and
+ * the core files of e.g. a restore_command are of no interest.  The child
+ * itself receives the SIGTERM too, after the SIGQUIT or SIGABRT.  Postmaster
+ * children never block SIGQUIT, so they normally act on that first.  But
+ * system() ignores SIGQUIT while waiting for the command, so a child waiting
+ * in system() acts on the SIGTERM, like in a fast shutdown.
  *
  * There is a race condition for recently-forked children: they might not
  * have executed setsid() yet.  So we signal the child directly as well as
@@ -3513,6 +3521,9 @@ static void
 signal_child(PMChild *pmchild, int signal)
 {
 	pid_t		pid = pmchild->pid;
+#ifdef HAVE_SETSID
+	int			group_signal;
+#endif
 
 	ereport(DEBUG3,
 			(errmsg_internal("sending signal %d/%s to %s process with pid %d",
@@ -3527,15 +3538,18 @@ signal_child(PMChild *pmchild, int signal)
 	{
 		case SIGINT:
 		case SIGTERM:
-		case SIGQUIT:
 		case SIGKILL:
+			group_signal = signal;
+			break;
+		case SIGQUIT:
 		case SIGABRT:
-			if (kill(-pid, signal) < 0)
-				elog(DEBUG3, "kill(%ld,%d) failed: %m", (long) (-pid), signal);
+			group_signal = SIGTERM;
 			break;
 		default:
-			break;
+			return;
 	}
+	if (kill(-pid, group_signal) < 0)
+		elog(DEBUG3, "kill(%ld,%d) failed: %m", (long) (-pid), group_signal);
 #endif
 }
 
