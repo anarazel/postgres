@@ -1139,9 +1139,17 @@ jobs:
           #   the thread at
           #   https://postgr.es/m/CAN55FZ06xanSbJdHe-CurjX_qNuBWZDEvS1kAk36L38YCtZXnw%40mail.gmail.com
           echo ::group::cpan_ipc_run
-          "o conf recommends_policy 0`no conf commit`nnotest install NJM/IPC-Run-20250809.0.tar.gz" | cpan
+          # TESTING: compare cpan without CPAN::SQLite, which Strawberry Perl
+          # enables, and cpanm, which doesn't need CPAN's index
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          if (${{ matrix.slice }} -eq 1) {
+            "o conf use_sqlite 0`no conf recommends_policy 0`no conf commit`nnotest install NJM/IPC-Run-20250809.0.tar.gz" | cpan
+          } else {
+            cpanm --notest NJM/IPC-Run-20250809.0.tar.gz
+          }
           if (!$?) { throw 'cmdfail' }
-          perl -mIPC::Run -e 1
+          Write-Host "installing IPC::Run took $($sw.Elapsed.TotalSeconds) s"
+          perl -MIPC::Run -e 'print qq(IPC::Run $IPC::Run::VERSION\n)'
           if (!$?) { throw 'cmdfail' }
           echo ::endgroup::
 
