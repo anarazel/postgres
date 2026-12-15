@@ -26,11 +26,14 @@ New-ItemProperty -Force -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Re
     -Name 'DumpType'  -Value 1 -PropertyType DWord
 ###
 
+# The debugger for native processes
+$arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x64' }
 $cdb64 = @(
-    'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe',
-    'C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe'
+    "C:\Program Files (x86)\Windows Kits\10\Debuggers\$arch\cdb.exe",
+    "C:\Program Files\Windows Kits\10\Debuggers\$arch\cdb.exe"
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-$cdb86 = $cdb64.Replace('\x64\', '\x86\')
+if (!$cdb64) { throw "could not find cdb.exe for $arch" }
+$cdb86 = $cdb64.Replace("\$arch\", '\x86\')
 
 ###
 # -p PID:
@@ -52,7 +55,7 @@ $cdb86 = $cdb64.Replace('\x64\', '\x86\')
 ###
 $debuggerArgs = ' -p %ld -e %ld -g -kqm -c ".lines -e; .symfix+ ; aS /x proc $tpid ; .block {.logappend ' + "$crashdir/crashlog-" + '${proc}.txt} ; lsa $ip ; ~*kP ; !peb ; .logclose ; q "'
 
-Write-Host "Using cdb (x64): $cdb64"
+Write-Host "Using cdb ($arch): $cdb64"
 Set-ItemProperty `
     -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug' `
     -Name 'Debugger' -Value ('"' + $cdb64 + '"' + $debuggerArgs)

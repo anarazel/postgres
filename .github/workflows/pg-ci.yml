@@ -997,7 +997,8 @@ jobs:
       !cancelled() &&
       needs.setup.outputs.windows == 'true' &&
       needs.sanity-check.result != 'failure'
-    runs-on: ${{ needs.setup.outputs.runs_on_windows }}
+    # TESTING: run on Windows on ARM
+    runs-on: windows-11-arm
     timeout-minutes: 60
 
     # As described at the top of the task, split the tests across two runners
@@ -1019,7 +1020,6 @@ jobs:
         -Dauto_features=disabled
         -Dcpp_args=/std:c++20
         -Dldap=enabled
-        -Dplperl=enabled
         -Dplpython=enabled
         -Dssl=openssl
         -Dtap_tests=enabled
@@ -1124,21 +1124,72 @@ jobs:
           Add-Content $env:GITHUB_ENV "PATH=$filtered"
           Write-Host "Removed Mercurial entries from PATH"
 
-      # Install some dependencies via msys64, that seems to be the fastest and
-      # most reliable
-      - name: Install dependencies, Mingw
-        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail "{0}"'
+      # TESTING: show where the tools the build uses are, and which
+      # architecture they are built for
+      - name: Show tool architectures
+        shell: pwsh
         run: |
-          # Install some dependencies via msys64, that seems to be the fastest
-          # and most reliable
-          pacman -S --noconfirm --needed --asdeps \
-            bison flex
+          function Get-PEArch($path) {
+            try {
+              $fs = [System.IO.File]::OpenRead($path)
+              try {
+                $br = New-Object System.IO.BinaryReader($fs)
+                $fs.Seek(0x3C, 'Begin') | Out-Null
+                $fs.Seek($br.ReadInt32() + 4, 'Begin') | Out-Null
+                switch ($br.ReadUInt16()) {
+                  0x8664 { 'x64' } 0xAA64 { 'arm64' } 0x14C { 'x86' } default { 'other' }
+                }
+              } finally { $fs.Close() }
+            } catch { 'unreadable' }
+          }
+          $ri = [System.Runtime.InteropServices.RuntimeInformation]
+          "OS: $($ri::OSArchitecture), pwsh: $($ri::ProcessArchitecture)"
+          foreach ($cmd in 'perl', 'cpanm', 'python', 'python3', 'bison', 'flex', 'win_bison', 'win_flex',
+                           'diff', 'sed', 'gzip', 'tar', 'git', 'meson', 'ninja', 'cmake', 'choco', 'pkg-config') {
+            $found = @(Get-Command $cmd -All -ErrorAction SilentlyContinue)
+            if (!$found) { "${cmd}: not found"; continue }
+            foreach ($c in $found) {
+              $arch = if ($c.Source -match '\.exe$') { Get-PEArch $c.Source } else { '' }
+              "${cmd}: $($c.Source) $arch"
+            }
+          }
+          if (Get-Command python -ErrorAction SilentlyContinue) {
+            python -c "import platform, sys; print('python:', platform.machine(), sys.version)"
+          }
+          if (Get-Command perl -ErrorAction SilentlyContinue) { perl -V:archname }
+          if (Test-Path C:\Strawberry\perl\bin\perl.exe) {
+            'Strawberry Perl: ' + (Get-PEArch C:\Strawberry\perl\bin\perl.exe)
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          'Visual Studio: ' + (& $vswhere -latest -products '*' -property displayName)
+          'VC ARM64 tools: ' + (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath)
+          'cdb: ' + ((Get-ChildItem 'C:\Program Files*\Windows Kits\10\Debuggers\*\cdb.exe' -ErrorAction SilentlyContinue).FullName -join ', ')
+          echo '::group::OpenSSL'
+          Get-ChildItem 'C:\Program Files\OpenSSL*', 'C:\Program Files (x86)\OpenSSL*', 'C:\OpenSSL*' `
+              -Recurse -Include *.dll, *.exe, *.lib -ErrorAction SilentlyContinue |
+            ForEach-Object { '{0,-10} {1}' -f $(if ($_.Extension -ne '.lib') { Get-PEArch $_.FullName } else { 'lib' }), $_.FullName }
+          echo '::endgroup::'
+          echo '::group::PATH'
+          $env:PATH -split ';'
+          echo '::endgroup::'
+          exit 0
 
-          # Make bison and flex visible
-          echo C:/msys64/usr/bin >> "$GITHUB_PATH"
+      # TESTING: the ARM image has no MSYS2.  Use winflexbison, and the tools
+      # of Git for Windows, e.g. diff.  These, as well as Strawberry Perl, are
+      # x64 binaries running emulated.
+      - name: Install dependencies, Chocolatey
+        shell: pwsh
+        run: |
+          choco install -y --no-progress winflexbison3
+          if (!$?) { throw 'cmdfail' }
+          if (!(Test-Path C:\Strawberry\perl\bin\perl.exe)) {
+            choco install -y --no-progress strawberryperl
+            if (!$?) { throw 'cmdfail' }
+          }
 
-          # Don't prefer mingw's perl
-          echo C:/Strawberry/perl/bin >> "$GITHUB_PATH"
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\Git\usr\bin'
+          # Don't prefer Git's perl
+          Add-Content $env:GITHUB_PATH 'C:\Strawberry\perl\bin'
 
       - name: Install dependencies
         shell: pwsh
@@ -1194,13 +1245,13 @@ jobs:
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vcvarsall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvarsall.bat'
+          $vcvarsall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -find 'VC\Auxiliary\Build\vcvarsall.bat'
           if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
           Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
 
       - name: Configure
         run: |
-          call "%VCVARSALL%" x64
+          call "%VCVARSALL%" arm64
           meson setup ^
             --backend ninja ^
             ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
@@ -1212,7 +1263,7 @@ jobs:
 
       - name: Build
         run: |
-          call "%VCVARSALL%" x64
+          call "%VCVARSALL%" arm64
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
@@ -1224,7 +1275,7 @@ jobs:
           # doesn't seem worth it.
           MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
           ADDITIONAL_SETUP: |
-            call "%VCVARSALL%" x64
+            call "%VCVARSALL%" arm64
         run: *meson_test_world_cmd
 
       - *resmon_stop_step
