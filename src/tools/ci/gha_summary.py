@@ -17,6 +17,7 @@
 
 import argparse
 import base64
+import collections
 import csv
 import glob
 import gzip
@@ -175,7 +176,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def job_host(job):
     """Cloud provider and region of a GitHub hosted runner, e.g. "Azure
-    centralus", from the start of the job's log.  Empty for self-hosted
+    centralus", and its image and version, e.g. "windows-2022
+    20261207.389.1", from the start of the job's log.  Empty for self-hosted
     runners."""
     url = '{}/repos/{}/actions/jobs/{}/logs'.format(
         os.environ['GITHUB_API_URL'], os.environ['GITHUB_REPOSITORY'], job['id'])
@@ -193,7 +195,9 @@ def job_host(job):
     with urllib.request.urlopen(location) as resp:
         head = resp.read(65536).decode('utf-8', errors='replace')
     fields = dict(re.findall(r'Z (Cloud|Region): (\S+)', head))
-    return ' '.join(fields[k] for k in ('Cloud', 'Region') if k in fields)
+    image = re.search(r'Z Image: (\S+)\r?\n\S+ Version: (\S+)', head)
+    return (' '.join(fields[k] for k in ('Cloud', 'Region') if k in fields),
+            ' '.join(image.groups()) if image else '')
 
 
 def step_kind(name):
@@ -263,6 +267,21 @@ def job_times(job):
         t = max(t, s1)
     times['phases'] = phases
     return times
+
+
+def load_csv(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, newline='', encoding='utf-8') as f:
+        return list(csv.DictReader(f))
+
+
+def load_json(path):
+    if not os.path.exists(path):
+        return None
+    # PowerShell may write a byte order mark
+    with open(path, encoding='utf-8-sig') as f:
+        return json.load(f)
 
 
 def load_resmon(path):
@@ -373,6 +392,10 @@ def summarize_run(args):
         with open(os.path.join(d, 'tests.json')) as f:
             info['tests'] = json.load(f)
         info['resmon'] = load_resmon(os.path.join(d, 'resource-usage.csv'))
+        info['process_totals'] = load_csv(os.path.join(d, 'resource-usage-process-totals.csv'))
+        info['process_io'] = load_csv(os.path.join(d, 'resource-usage-process-io.csv'))
+        info['update_start'] = load_json(os.path.join(d, 'windows-update-start.json'))
+        info['update_events'] = load_json(os.path.join(d, 'windows-update-events.json'))
         info['dir'] = d
         artifacts[info['runner_name']] = info
 
@@ -391,7 +414,7 @@ def summarize_run(args):
         if not job.get('completed_at'):
             continue
         job['times'] = job_times(job)
-        job['host'] = job_host(job)
+        job['host'], job['image'] = job_host(job)
         job['artifact'] = artifacts.get(job.get('runner_name'))
         jobs.append(job)
     jobs.sort(key=lambda j: j['name'])
@@ -450,6 +473,23 @@ def summarize_run(args):
     if skipped:
         md.append('Skipped: ' + ', '.join(sorted(skipped)))
         md.append('')
+
+    reports = [(job, update_report(job)) for job in jobs]
+    reports = [(job, r) for job, r in reports if r]
+    if reports:
+        md.append('### Windows Update and Defender')
+        md.append('')
+        for job, r in reports:
+            md.append('<details><summary>{}</summary>'.format(job['name']))
+            md.append('')
+            md.append('```')
+            md += r
+            md.append('```')
+            md.append('</details>')
+            md.append('')
+        with open(os.path.join(args.output, 'windows-update-report.txt'), 'w') as f:
+            for job, r in reports:
+                f.write('\n'.join(r) + '\n\n')
 
     write_tests_by_runtime(jobs, os.path.join(args.output, 'tests-by-runtime.txt'))
 
@@ -780,6 +820,15 @@ def write_html(path, jobs, failures, run_start, skipped, outdir):
                    e(os.environ.get('GITHUB_RUN_ID', ''))))
     out.append('<script type="text/plain" id="trace">{}</script>'.format(trace))
 
+    # What Windows Update and Defender did in the Windows jobs
+    reports = [(job, update_report(job)) for job in jobs]
+    reports = [(job, r) for job, r in reports if r]
+    if reports:
+        nav.append(('updates', 'Windows Update and Defender'))
+        out.append('<h3 id="updates">Windows Update and Defender</h3>')
+        for job, r in reports:
+            out.append('<h4>{}</h4><pre>{}</pre>'.format(e(job['name']), e('\n'.join(r))))
+
     # Runtime of each test in each job, longest first
     with_tests = [j for j in jobs if j['artifact'] and j['artifact']['tests']]
     if with_tests:
@@ -1003,6 +1052,218 @@ def trace_json(jobs, run_start):
             events.append({'ph': 'M', 'pid': pid, 'tid': tid,
                            'name': 'thread_sort_index', 'args': {'sort_index': tid}})
     return json.dumps({'traceEvents': events}, separators=(',', ':'))
+
+
+# The processes of Windows Update and Defender: by executable, and svchost
+# by the service it hosts
+UPDATE_CATEGORIES = (
+    ('Windows Update',
+     re.compile(r'(TiWorker|TrustedInstaller|MoUsoCoreWorker|usoclient|WaaSMedicAgent|'
+                r'wuauclt|SIHClient)\.exe$', re.I),
+     re.compile(r'svchost\.exe.* -s (wuauserv|UsoSvc|WaaSMedicSvc|BITS|DoSvc)\b', re.I)),
+    ('Defender',
+     re.compile(r'(MsMpEng|MpDefenderCoreService|NisSrv|MpCmdRun|MpSigStub|'
+                r'UpdatePlatform\S*|SecurityHealthService|SecurityHealthHost)\.exe$', re.I),
+     re.compile(r'svchost\.exe.* -s (WinDefend|WdNisSvc)\b', re.I)),
+)
+
+# The events shown in the report: all of the Windows Update client, the
+# service control manager's for the services above, and Defender's about
+# starting and updating
+DEFENDER_EVENTS = (1152, 2000, 2001, 2002, 2003, 2004, 2010, 2014)
+
+
+# The Defender settings shown in the report, from Get-MpComputerStatus and
+# Get-MpPreference
+DEFENDER_STATUS = ('AMRunningMode', 'RealTimeProtectionEnabled', 'IsTamperProtected',
+                   'AntivirusSignatureAge', 'AntivirusSignatureLastUpdated')
+DEFENDER_PREFERENCES = ('DisableRealtimeMonitoring', 'ExclusionPath', 'ScanScheduleDay',
+                        'SignatureUpdateInterval', 'SignatureScheduleDay',
+                        'SignatureScheduleTime', 'SignatureUpdateCatchupInterval',
+                        'SignatureFallbackOrder', 'SignatureDisableUpdateOnStartupWithoutEngine',
+                        'EngineUpdatesChannel', 'PlatformUpdatesChannel',
+                        'DefinitionUpdatesChannel')
+
+
+def defender_setting_text(v):
+    if isinstance(v, list):
+        return ' '.join(map(str, v))
+    # ConvertTo-Json writes a TimeSpan as an object with its components
+    if isinstance(v, dict) and 'Ticks' in v:
+        return '{}{:02}:{:02}'.format('{} days '.format(v['Days']) if v['Days'] else '',
+                                      v['Hours'], v['Minutes'])
+    return str(v)
+
+
+def defender_settings(state):
+    """The settings above, as (name, value as text) pairs"""
+    out = []
+    for key, names in (('defender', DEFENDER_STATUS),
+                       ('defender_preferences', DEFENDER_PREFERENCES)):
+        d = state.get(key) or {}
+        for n in names:
+            if n in d:
+                out.append((n, defender_setting_text(d[n])))
+    return out
+
+
+def update_category(proc):
+    for name, names, svchost in UPDATE_CATEGORIES:
+        if names.match(proc['name']) or svchost.search(proc['cmdline']):
+            return name
+    return None
+
+
+def parse_iso(s):
+    # PowerShell writes 7 fractional digits, Python accepts at most 6
+    return parse_time(re.sub(r'(\.\d{6})\d+', r'\1', s))
+
+
+def event_text(e):
+    """The first line of an event's message, with the versions for Defender
+    updates"""
+    lines = [l.strip() for l in e['message'].splitlines() if l.strip()]
+    text = lines[0] if lines else ''
+    # e.g. "Current security intelligence Version: 1.467.11.0", the
+    # messages about signature updates also contain the engine versions
+    kind = {2000: 'security intelligence', 2001: 'security intelligence',
+            2002: 'Engine', 2003: 'Engine'}.get(e['id'])
+    versions = {when: v for when, what, v in re.findall(
+        r'^\s*(Current|Previous) (.*?) Version: (\S+)', e['message'], re.M)
+        if kind and what == kind}
+    if 'Current' in versions:
+        text += ' {} (was {})'.format(versions['Current'], versions.get('Previous', '?'))
+    m = re.search(r'^\s*Platform Version: (\S+)', e['message'], re.M)
+    if m:
+        text += ' platform ' + m.group(1)
+    return text
+
+
+def update_report(job):
+    """Text lines describing what Windows Update and Defender did during a
+    job: their CPU time and I/O, the related events, and the disk reads of
+    the whole machine after Defender updated itself.  None for jobs without
+    the needed data."""
+    a = job['artifact']
+    if not a or not a.get('process_totals'):
+        return None
+    rows = a['resmon']
+    ev = a.get('update_events') or {}
+    boot = parse_iso(ev['boot']) if ev.get('boot') else None
+    utc = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime('%H:%M:%S')
+
+    def when(t):
+        return utc(t) + (' (boot+{})'.format(fmt_dur(t - boot)) if boot else '')
+
+    lines = ['{}: {}'.format(job['name'], ', '.join(
+        x for x in (job.get('image'), job.get('host'), cpus_desc(a)) if x))]
+    if boot:
+        lines.append('booted at {} UTC'.format(utc(boot)))
+    if rows:
+        lines.append('resource monitor ran {} to {} UTC'.format(
+            utc(rows[0]['time']), utc(rows[-1]['time'])))
+    start = a.get('update_start') or {}
+    for label, state in (('at the start of the job', start), ('at the end of the job', ev)):
+        d = state.get('defender') or {}
+        services = ', '.join('{} {}/{}'.format(x['name'], x['status'], x['start_type'])
+                             for x in state.get('services') or [])
+        if d or services:
+            lines.append('{}: Defender platform {}, engine {}, signatures {}; {}'.format(
+                label, d.get('AMProductVersion'), d.get('AMEngineVersion'),
+                d.get('AntivirusSignatureVersion'), services))
+
+    settings = defender_settings(start)
+    if settings:
+        lines.append('Defender settings at the start of the job: ' +
+                     ', '.join('{} {}'.format(n, v) for n, v in settings))
+        end = dict(defender_settings(ev))
+        changed = [(n, v, end[n]) for n, v in settings if n in end and end[n] != v]
+        if changed:
+            lines.append('changed by the end of the job: ' +
+                         ', '.join('{} {} -> {}'.format(n, v, w) for n, v, w in changed))
+
+    groups = collections.defaultdict(list)
+    for t in a['process_totals']:
+        c = update_category(t)
+        if c:
+            groups[c].append(t)
+    intervals = collections.defaultdict(list)
+    for r in a.get('process_io') or []:
+        c = update_category(r)
+        if c:
+            intervals[c].append(float(r['time']))
+    f = lambda t, k: float(t[k])
+    lines.append('')
+    lines.append('CPU time and I/O while the resource monitor ran (I/O includes reads served from')
+    lines.append('the cache, but not paging I/O, e.g. of memory mapped files):')
+    lines.append('  {:<15} {:>8} {:>9} {:>9} {:>11}  {}'.format(
+        '', 'CPU s', 'system s', 'read MB', 'written MB', 'active (UTC)'))
+    for c, _, _ in UPDATE_CATEGORIES:
+        ps = groups.get(c, [])
+        lines.append('  {:<15} {:>8.1f} {:>9.1f} {:>9.0f} {:>11.0f}  {}'.format(
+            c, sum(f(t, 'cpu_user') + f(t, 'cpu_system') for t in ps),
+            sum(f(t, 'cpu_system') for t in ps),
+            sum(f(t, 'read_bytes') for t in ps) / 1e6,
+            sum(f(t, 'write_bytes') for t in ps) / 1e6,
+            '{} to {}'.format(utc(min(intervals[c])), utc(max(intervals[c])))
+            if intervals[c] else ''))
+    if rows:
+        fields = [k for k in rows[0] if k.startswith('cpu_') and not k.startswith('cpu_guest')]
+        busy = sum(rows[-1][k] - rows[0][k] for k in fields
+                   if k not in ('cpu_idle', 'cpu_iowait'))
+        lines.append('  {:<15} {:>8.1f}  (busy CPU time of the whole machine)'.format('all', busy))
+    for c, _, _ in UPDATE_CATEGORIES:
+        for t in sorted(groups.get(c, []), key=lambda t: -(f(t, 'cpu_user') + f(t, 'cpu_system'))):
+            lines.append('  {}: CPU {:.1f}s (system {:.1f}s), read {:.0f} MB, written {:.0f} MB, '
+                         'pid {} seen {} to {}: {}'.format(
+                             c, f(t, 'cpu_user') + f(t, 'cpu_system'), f(t, 'cpu_system'),
+                             f(t, 'read_bytes') / 1e6, f(t, 'write_bytes') / 1e6, t['pid'],
+                             utc(f(t, 'first_seen')), utc(f(t, 'last_seen')), t['cmdline'][:150]))
+
+    events = [e for e in ev.get('events') or []
+              if 'WindowsUpdateClient' in e['log'] or e['log'] == 'System' or
+              ('Defender' in e['log'] and e['id'] in DEFENDER_EVENTS)]
+    timeline = [(parse_iso(e['time']), '{:<13} {:>5} {}'.format(
+                     'WindowsUpdate' if 'WindowsUpdateClient' in e['log'] else
+                     'Defender' if 'Defender' in e['log'] else e['log'],
+                     e['id'], event_text(e)))
+                for e in events]
+    timeline += [(parse_iso(t['last_run']), 'scheduled task {} ran, result {}'.format(
+                      t['task'], t['result']))
+                 for t in ev.get('tasks') or []]
+    if timeline and job.get('started_at'):
+        timeline.append((parse_time(job['started_at']), '-- job started'))
+    if timeline:
+        lines.append('')
+        lines.append('events and scheduled tasks since boot (UTC):')
+        for t, text in sorted(timeline, key=lambda x: x[0]):
+            lines.append('  {:<21} {}'.format(when(t), text))
+
+    if rows and 'disk_read_bytes' in rows[0]:
+        def reads(t0, t1):
+            sel = [r for r in rows if t0 <= r['time'] <= t1]
+            return (sel[-1]['disk_read_bytes'] - sel[0]['disk_read_bytes']) / 1e9 if len(sel) > 1 else 0
+        lines.append('')
+        # the counters count from boot
+        lines.append('disk reads of the whole machine: {:.2f} GB before the resource monitor started '
+                     'at {}, {:.2f} GB while it ran'.format(
+                         rows[0]['disk_read_bytes'] / 1e9, when(rows[0]['time']),
+                         reads(rows[0]['time'], rows[-1]['time'])))
+        peak = max(((reads(r['time'], r['time'] + 30), r['time']) for r in rows), default=None)
+        if peak:
+            lines.append('  most in 30 s: {:.2f} GB from {}'.format(peak[0], when(peak[1])))
+        # The reads of a platform update start before its event, which is
+        # logged once it has succeeded.
+        for e in events:
+            if e['id'] == 2014:
+                t = parse_iso(e['time'])
+                if not rows[0]['time'] <= t <= rows[-1]['time']:
+                    continue
+                t0 = max(t - 120, rows[0]['time'])
+                t1 = min(t + 120, rows[-1]['time'])
+                lines.append('  around the Defender platform update at {}, from {} to {}: {:.2f} GB'.format(
+                    utc(t), utc(t0), utc(t1), reads(t0, t1)))
+    return lines
 
 
 def plot_name(job):
