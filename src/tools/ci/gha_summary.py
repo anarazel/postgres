@@ -799,7 +799,9 @@ def plot_jobs(jobs, outdir):
             csv=os.path.join(a['dir'], 'resource-usage.csv'),
             png=os.path.join(outdir, 'resources-{}.png'.format(plot_name(job))),
             svg=os.path.join(outdir, 'resources-{}.svg'.format(plot_name(job))),
-            phases=job['times']['phases'], phase_colors=PHASE_COLORS))
+            phases=job['times']['phases'], phase_colors=PHASE_COLORS,
+            tests=[dict(t, failed=t['result'] in FAILED_RESULTS)
+                   for t in a['tests']]))
 
 
 def main():
