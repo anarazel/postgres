@@ -1041,6 +1041,25 @@ jobs:
               Write-Host "AntivirusEnabled: $($status.AntivirusEnabled)"
           }
 
+      # TESTING: the image disables Windows Update, but it still runs and
+      # updates Defender during the job.  See whether stopping it, and the
+      # Update Orchestrator, at the start of the job prevents that.
+      - &windows_stop_update_step
+        name: Stop Windows Update
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          foreach ($name in 'wuauserv', 'UsoSvc') {
+            try {
+              Stop-Service -Name $name -Force
+              Set-Service -Name $name -StartupType Disabled
+            } catch {
+              Write-Host "could not stop and disable ${name}: $_"
+            }
+          }
+          Get-Service wuauserv, UsoSvc, WaaSMedicSvc -ErrorAction SilentlyContinue |
+            Format-Table -AutoSize Name, Status, StartType
+
       - *checkout_step
       - *pip_install_psutil_step
       - *resmon_start_step
@@ -1300,6 +1319,7 @@ jobs:
 
     steps:
       - *windows_disable_defender_step
+      - *windows_stop_update_step
       - *window_setup_hosts_step
       - *checkout_step
 
