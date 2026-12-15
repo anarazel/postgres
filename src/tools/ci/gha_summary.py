@@ -19,6 +19,7 @@ import argparse
 import base64
 import csv
 import glob
+import gzip
 import html
 import json
 import os
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 
 FAILED_RESULTS = ('FAIL', 'ERROR', 'TIMEOUT', 'UNEXPECTEDPASS', 'INTERRUPT')
 
@@ -631,6 +632,49 @@ document.querySelectorAll('table.sortable').forEach(function (table) {
   var def = table.getAttribute('data-default-sort');
   if (def !== null) sortBy(parseInt(def, 10), false);
 });
+
+/* See https://perfetto.dev/docs/visualization/deep-linking-to-perfetto-ui */
+(function () {
+  var button = document.getElementById('open-perfetto');
+  if (!button) return;
+  var origin = 'https://ui.perfetto.dev';
+  function trace() {
+    var data = atob(document.getElementById('trace').textContent);
+    var bytes = Uint8Array.from(data, function (c) { return c.charCodeAt(0); });
+    return new Response(new Blob([bytes]).stream()
+      .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  }
+  button.addEventListener('click', function () {
+    /* only allowed while handling the click */
+    var win = window.open(origin);
+    if (!win) {
+      alert('Could not open ' + origin + ', are popups blocked?');
+      return;
+    }
+    trace().then(function (buffer) {
+      /* Perfetto can only receive the trace once it is loaded, it answers a
+         PING with PONG then */
+      var timer = setInterval(function () { win.postMessage('PING', origin); }, 50);
+      window.addEventListener('message', function onMessage(e) {
+        if (e.origin !== origin || e.data !== 'PONG') return;
+        clearInterval(timer);
+        window.removeEventListener('message', onMessage);
+        win.postMessage({perfetto: {buffer: buffer,
+                                    title: button.getAttribute('data-title'),
+                                    fileName: 'ci-trace.json'}}, origin);
+      });
+    });
+  });
+  document.getElementById('save-trace').addEventListener('click', function (e) {
+    e.preventDefault();
+    trace().then(function (buffer) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([buffer], {type: 'application/json'}));
+      a.download = 'ci-trace.json';
+      a.click();
+    });
+  });
+})();
 """
 
 HTML_CSS = """
@@ -713,6 +757,22 @@ def write_html(path, jobs, failures, run_start, skipped, outdir):
         out.append('<h3 id="timeline">Resource usage of all jobs</h3>')
         out.append(embed_plot(timeline))
 
+    # The trace for Perfetto is embedded gzip compressed, and sent to it by
+    # the page's JavaScript
+    nav.append(('perfetto', 'Perfetto'))
+    trace = base64.b64encode(gzip.compress(
+        trace_json(jobs, run_start).encode('utf-8'))).decode('ascii')
+    out.append('<h3 id="perfetto">Zoomable timeline</h3>')
+    out.append('<p><button id="open-perfetto" data-title="CI run {}">Open in '
+               'Perfetto</button> shows the phases, steps, tests and resource '
+               'usage of all jobs on a common time axis in '
+               '<a href="https://ui.perfetto.dev">ui.perfetto.dev</a>, which '
+               'processes them in the browser.  That doesn\'t work for a copy of '
+               'this page opened from disk; <a id="save-trace" href="#">save the '
+               'trace</a> and open it there instead.</p>'.format(
+                   e(os.environ.get('GITHUB_RUN_ID', ''))))
+    out.append('<script type="text/plain" id="trace">{}</script>'.format(trace))
+
     # Runtime of each test in each job, longest first
     with_tests = [j for j in jobs if j['artifact'] and j['artifact']['tests']]
     if with_tests:
@@ -780,6 +840,153 @@ def write_html(path, jobs, failures, run_start, skipped, outdir):
     out.append('<script>{}</script></body></html>'.format(HTML_JS))
     with open(path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(out))
+
+
+def core_files(job):
+    """The core files written during a job, from the cores.txt the macOS job
+    creates, as dicts with the file, its size, the program it is from, and
+    the start and end of writing it"""
+    path = os.path.join(job['artifact']['dir'], 'cores.txt')
+    if not os.path.exists(path):
+        return []
+    # cores.txt only has the time of day
+    start = parse_time(job['started_at'])
+    day = datetime.fromtimestamp(start, timezone.utc).strftime('%Y-%m-%d ')
+    cores = []
+    with open(path) as f:
+        for line in f:
+            m = re.match(r'(\S+): (\d+) bytes, written (\S+) - (\S+) UTC', line)
+            if m:
+                times = []
+                for hms in (m.group(3), m.group(4)):
+                    t = datetime.strptime(day + hms, '%Y-%m-%d %H:%M:%S').replace(
+                        tzinfo=timezone.utc).timestamp()
+                    if t < start:
+                        t += 24 * 3600
+                    times.append(t)
+                cores.append({'file': m.group(1), 'bytes': int(m.group(2)),
+                              'start': times[0], 'end': times[1],
+                              'program': None})
+                continue
+            m = re.search(r'target #0: (\S+)', line)
+            if m and cores:
+                cores[-1]['program'] = m.group(1)
+    return cores
+
+
+def trace_json(jobs, run_start):
+    """The run in the Chrome JSON trace event format, as e.g. Perfetto can
+    show it: each job's phases, steps, tests and core files, and its resource
+    usage as counters"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import resmon
+
+    def us(t):
+        return round((t - run_start) * 1e6)
+
+    events = []
+    for pid, job in enumerate(jobs, 1):
+        machine = ', '.join(x for x in (job.get('host'), cpus_desc(job['artifact'])) if x)
+        events.append({'ph': 'M', 'pid': pid, 'name': 'process_name',
+                       'args': {'name': job['name'] + (' - ' + machine if machine else '')}})
+        events.append({'ph': 'M', 'pid': pid, 'name': 'process_sort_index',
+                       'args': {'sort_index': pid}})
+
+        def span(tid, name, s0, s1, args=None):
+            e = {'ph': 'X', 'pid': pid, 'tid': tid, 'name': name, 'ts': us(s0),
+                 'dur': max(us(s1) - us(s0), 0)}
+            if args:
+                e['args'] = args
+            events.append(e)
+
+        threads = {1: 'phases', 2: 'steps'}
+        for kind, s0, s1 in job['times']['phases']:
+            span(1, kind, s0, s1)
+        for s in job.get('steps', []):
+            if s.get('started_at') and s.get('completed_at') and \
+                    s.get('conclusion') != 'skipped':
+                span(2, s['name'], parse_time(s['started_at']),
+                     parse_time(s['completed_at']), {'conclusion': s.get('conclusion')})
+
+        a = job['artifact']
+        if a:
+            cores = core_files(job)
+            if cores:
+                threads[3] = 'core files'
+            for c in cores:
+                span(3, os.path.basename(c['program'] or c['file']),
+                     c['start'], c['end'],
+                     {'file': c['file'], 'MB': round(c['bytes'] / 1e6),
+                      'program': c['program']})
+
+            lanes, nlanes = resmon.test_lanes(
+                [t for t in a['tests'] if t['start'] is not None])
+            for lane in range(nlanes):
+                threads[10 + lane] = 'tests {}'.format(lane + 1)
+            # test_lanes() allows tests in a lane to overlap a little, which
+            # would make slices in a track overlap without being nested
+            ends = []
+            next_start = {}
+            for lane, t in reversed(lanes):
+                end = t['start'] + (t['duration'] or 0)
+                ends.append(min(end, next_start.get(lane, end)))
+                next_start[lane] = t['start']
+            for (lane, t), end in zip(lanes, reversed(ends)):
+                args = {'result': t['result']}
+                u = t.get('usage')
+                if u:
+                    args['CPU s'] = round(u['user_s'] + u['system_s'], 2)
+                    args['system CPU s'] = round(u['system_s'], 2)
+                    if 'processes' in u:
+                        args['processes'] = u['processes']
+                    if 'write_bytes' in u:
+                        args['MB written'] = round(u['write_bytes'] / 1e6, 1)
+                span(10 + lane, t['test'], t['start'], end, args)
+
+            rows = a['resmon']
+            if rows:
+                fields = [k for k in rows[0] if k.startswith('cpu_') and
+                          not k.startswith('cpu_guest')]
+                user = [k for k in ('cpu_user', 'cpu_nice') if k in rows[0]]
+                idle = [k for k in ('cpu_idle', 'cpu_iowait') if k in rows[0]]
+                system = [k for k in fields if k not in user + idle]
+                for prev, cur in zip(rows, rows[1:]):
+                    dt = cur['time'] - prev['time']
+                    total = sum(cur[k] - prev[k] for k in fields)
+                    if dt <= 0 or total <= 0:
+                        continue
+
+                    def pct(keys):
+                        return round(100 * sum(cur[k] - prev[k] for k in keys) / total, 1)
+
+                    # a counter's value holds from its timestamp on, and
+                    # these are averages since the previous sample
+                    ts = us(prev['time'])
+                    cpu = {'user': pct(user), 'system': pct(system),
+                           'idle': pct(['cpu_idle'])}
+                    if 'cpu_iowait' in cur:
+                        cpu['iowait'] = pct(['cpu_iowait'])
+                    events.append({'ph': 'C', 'pid': pid, 'name': 'CPU %',
+                                   'ts': ts, 'args': cpu})
+                    if 'disk_read_bytes' in cur:
+                        events.append({'ph': 'C', 'pid': pid, 'name': 'disk MB/s',
+                                       'ts': ts, 'args': {
+                                           k: round((cur['disk_{}_bytes'.format(k)] -
+                                                     prev['disk_{}_bytes'.format(k)]) / dt / 1e6, 1)
+                                           for k in ('read', 'write')}})
+                    events.append({'ph': 'C', 'pid': pid, 'name': 'memory GB',
+                                   'ts': ts, 'args': {
+                                       'used': round(cur['mem_used'] / 1e9, 2),
+                                       'available': round(cur['mem_available'] / 1e9, 2)}})
+                    events.append({'ph': 'C', 'pid': pid, 'name': 'processes',
+                                   'ts': ts, 'args': {'processes': cur['processes']}})
+
+        for tid, name in threads.items():
+            events.append({'ph': 'M', 'pid': pid, 'tid': tid, 'name': 'thread_name',
+                           'args': {'name': name}})
+            events.append({'ph': 'M', 'pid': pid, 'tid': tid,
+                           'name': 'thread_sort_index', 'args': {'sort_index': tid}})
+    return json.dumps({'traceEvents': events}, separators=(',', ':'))
 
 
 def plot_name(job):
