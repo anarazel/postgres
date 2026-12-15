@@ -886,7 +886,7 @@ sub backup
 
 	local %ENV = $self->_get_env();
 
-	print "# Taking pg_basebackup $backup_name from node \"$name\"\n";
+	note("Taking pg_basebackup $backup_name from node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
 		'pg_basebackup', '--no-sync',
 		'--pgdata' => $backup_path,
@@ -894,7 +894,7 @@ sub backup
 		'--port' => $self->port,
 		'--checkpoint' => 'fast',
 		@{ $params{backup_options} });
-	print "# Backup finished\n";
+	note("Backup finished");
 	return;
 }
 
@@ -975,8 +975,9 @@ sub init_from_backup
 	$params{has_restoring} = 0 unless defined $params{has_restoring};
 	$params{standby} = 1 unless defined $params{standby};
 
-	print
-	  "# Initializing node \"$node_name\" from backup \"$backup_name\" of node \"$root_name\"\n";
+	note(
+		"Initializing node \"$node_name\" from backup \"$backup_name\" of node \"$root_name\""
+	);
 	croak "Backup \"$backup_name\" does not exist at $backup_path"
 	  unless -d $backup_path;
 
@@ -1186,7 +1187,7 @@ sub start
 
 	BAIL_OUT("node \"$name\" is already running") if defined $self->{_pid};
 
-	print("### Starting node \"$name\"\n");
+	note("### Starting node \"$name\"");
 
 	# Temporarily unset PGAPPNAME so that the server doesn't
 	# inherit it.  Otherwise this could affect libpqwalreceiver
@@ -1206,8 +1207,8 @@ sub start
 
 	if ($ret != 0)
 	{
-		print "# pg_ctl start failed; see logfile for details: "
-		  . $self->logfile . "\n";
+		note("pg_ctl start failed; see logfile for details: "
+			  . $self->logfile);
 
 		# pg_ctl could have timed out, so check to see if there's a pid file;
 		# otherwise our END block will fail to shut down the new postmaster.
@@ -1241,7 +1242,7 @@ sub kill9
 
 	local %ENV = $self->_get_env();
 
-	print "### Killing node \"$name\" using signal 9\n";
+	note("### Killing node \"$name\" using signal 9");
 	kill(9, $self->{_pid});
 	$self->{_pid} = undef;
 	return;
@@ -1277,7 +1278,7 @@ sub stop
 	$mode = 'fast' unless defined $mode;
 	return 1 unless defined $self->{_pid};
 
-	print "### Stopping node \"$name\" using mode $mode\n";
+	note("### Stopping node \"$name\" using mode $mode");
 	my @cmd = ('pg_ctl', '--pgdata' => $pgdata, '--mode' => $mode, 'stop');
 	if ($params{timeout})
 	{
@@ -1287,7 +1288,7 @@ sub stop
 
 	if ($ret != 0)
 	{
-		print "# pg_ctl stop failed: $ret\n";
+		note("pg_ctl stop failed: $ret");
 
 		# Check to see if we still have a postmaster or not.
 		$self->_update_pid(-1);
@@ -1317,7 +1318,7 @@ sub reload
 
 	local %ENV = $self->_get_env();
 
-	print "### Reloading node \"$name\"\n";
+	note("### Reloading node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
 		'pg_ctl',
 		'--pgdata' => $pgdata,
@@ -1365,7 +1366,7 @@ sub restart
 
 	local %ENV = $self->_get_env(PGAPPNAME => undef);
 
-	print "### Restarting node \"$name\"\n";
+	note("### Restarting node \"$name\"");
 
 	my $log_location = -s $self->logfile;
 
@@ -1391,8 +1392,8 @@ sub restart
 
 	if ($ret != 0)
 	{
-		print "# pg_ctl restart failed; see logfile for details: "
-		  . $self->logfile . "\n";
+		note("pg_ctl restart failed; see logfile for details: "
+			  . $self->logfile);
 
 		# pg_ctl could have timed out, so check to see if there's a pid file;
 		# otherwise our END block will fail to shut down the new postmaster.
@@ -1424,7 +1425,7 @@ sub promote
 
 	local %ENV = $self->_get_env();
 
-	print "### Promoting node \"$name\"\n";
+	note("### Promoting node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
 		'pg_ctl',
 		'--pgdata' => $pgdata,
@@ -1451,7 +1452,7 @@ sub logrotate
 
 	local %ENV = $self->_get_env();
 
-	print "### Rotating log in node \"$name\"\n";
+	note("### Rotating log in node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
 		'pg_ctl',
 		'--pgdata' => $pgdata,
@@ -1467,7 +1468,7 @@ sub enable_streaming
 	my $root_connstr = $root_node->connstr;
 	my $name = $self->name;
 
-	print "### Enabling streaming replication for node \"$name\"\n";
+	note("### Enabling streaming replication for node \"$name\"");
 	$self->append_conf(
 		$self->_recovery_file, qq(
 primary_conninfo='$root_connstr'
@@ -1483,7 +1484,7 @@ sub enable_restoring
 	my $path = $root_node->archive_dir;
 	my $name = $self->name;
 
-	print "### Enabling WAL restore for node \"$name\"\n";
+	note("### Enabling WAL restore for node \"$name\"");
 
 	# On Windows, the path specified in the restore command needs to use
 	# double back-slashes to work properly and to be able to detect properly
@@ -1553,7 +1554,7 @@ sub enable_archiving
 	my $path = $self->archive_dir;
 	my $name = $self->name;
 
-	print "### Enabling WAL archiving for node \"$name\"\n";
+	note("### Enabling WAL archiving for node \"$name\"");
 
 	# On Windows, the path specified in the restore command needs to use
 	# double back-slashes to work properly and to be able to detect properly
@@ -1596,13 +1597,14 @@ sub _update_pid
 		# This protects against stale PID files left by crashed postmasters.
 		if ($is_running == -1 && kill(0, $self->{_pid}) == 0)
 		{
-			print
-			  "# Stale postmaster.pid file for node \"$name\": PID $self->{_pid} no longer exists\n";
+			note(
+				"Stale postmaster.pid file for node \"$name\": PID $self->{_pid} no longer exists"
+			);
 			$self->{_pid} = undef;
 			return;
 		}
 
-		print "# Postmaster PID for node \"$name\" is $self->{_pid}\n";
+		note("Postmaster PID for node \"$name\" is $self->{_pid}");
 
 		# If we found a pidfile when there shouldn't be one, complain.
 		BAIL_OUT("postmaster.pid unexpectedly present") if $is_running == 0;
@@ -1610,7 +1612,7 @@ sub _update_pid
 	}
 
 	$self->{_pid} = undef;
-	print "# No postmaster PID for node \"$name\"\n";
+	note("No postmaster PID for node \"$name\"");
 
 	# Complain if we expected to find a pidfile.
 	BAIL_OUT("postmaster.pid unexpectedly not present") if $is_running == 1;
@@ -1942,7 +1944,7 @@ sub get_free_port
 
 		# advance $port, wrapping correctly around range end
 		$port = $port_lower_bound if ++$port > $port_upper_bound;
-		print "# Checking port $port\n";
+		note("Checking port $port");
 
 		# Check first that candidate port number is not included in
 		# the list of already-registered nodes.
@@ -1981,7 +1983,7 @@ sub get_free_port
 		}
 	}
 
-	print "# Found port $port\n";
+	note("Found port $port");
 
 	# Update port for next time
 	$last_port_assigned = $port;
@@ -3462,12 +3464,12 @@ sub wait_for_catchup
 			$target_lsn = $self->lsn('write');
 		}
 	}
-	print "Waiting for replication conn "
-	  . $standby_name . "'s "
-	  . $mode
-	  . "_lsn to pass "
-	  . $target_lsn . " on "
-	  . $self->name . "\n";
+	note(   "Waiting for replication conn "
+		  . $standby_name . "'s "
+		  . $mode
+		  . "_lsn to pass "
+		  . $target_lsn . " on "
+		  . $self->name);
 	# Before release 12 walreceiver just set the application name to
 	# "walreceiver"
 
@@ -3510,7 +3512,7 @@ sub wait_for_catchup
 
 		if ($wait_succeeded && $output eq 'success')
 		{
-			print "done\n";
+			note("done");
 			return;
 		}
 
@@ -3577,7 +3579,7 @@ ${details});
 			croak "timed out waiting for catchup";
 		}
 	}
-	print "done\n";
+	note("done");
 	return;
 }
 
@@ -3633,12 +3635,12 @@ sub wait_for_slot_catchup
 		croak "valid modes are restart, confirmed_flush";
 	}
 	croak 'target lsn must be specified' unless defined($target_lsn);
-	print "Waiting for replication slot "
-	  . $slot_name . "'s "
-	  . $mode
-	  . "_lsn to pass "
-	  . $target_lsn . " on "
-	  . $self->name . "\n";
+	note(   "Waiting for replication slot "
+		  . $slot_name . "'s "
+		  . $mode
+		  . "_lsn to pass "
+		  . $target_lsn . " on "
+		  . $self->name);
 	my $query =
 	  qq[SELECT '$target_lsn' <= ${mode}_lsn FROM pg_catalog.pg_replication_slots WHERE slot_name = '$slot_name';];
 	if (!$self->poll_query_until('postgres', $query))
@@ -3650,7 +3652,7 @@ sub wait_for_slot_catchup
 ${details});
 		croak "timed out waiting for catchup";
 	}
-	print "done\n";
+	note("done");
 	return;
 }
 
@@ -3681,7 +3683,7 @@ sub wait_for_subscription_sync
 	$dbname = defined($dbname) ? $dbname : 'postgres';
 
 	# Wait for all tables to finish initial sync.
-	print "Waiting for all subscriptions in \"$name\" to synchronize data\n";
+	note("Waiting for all subscriptions in \"$name\" to synchronize data");
 	my $query =
 	  qq[SELECT count(1) = 0 FROM pg_subscription_rel WHERE srsubstate NOT IN ('r', 's');];
 	if (!$self->poll_query_until($dbname, $query))
@@ -3701,7 +3703,7 @@ ${details});
 		$publisher->wait_for_catchup($subname);
 	}
 
-	print "done\n";
+	note("done");
 	return;
 }
 
@@ -4061,7 +4063,7 @@ sub checksum_enable_offline
 {
 	my ($self) = @_;
 
-	print "# Enabling checksums in \"$self->data_dir\"\n";
+	note("Enabling checksums in \"" . $self->data_dir . "\"");
 	PostgreSQL::Test::Utils::system_or_bail('pg_checksums', '-D',
 		$self->data_dir, '-e');
 	return;
@@ -4079,7 +4081,7 @@ sub checksum_disable_offline
 {
 	my ($self) = @_;
 
-	print "# Disabling checksums in \"$self->data_dir\"\n";
+	note("Disabling checksums in \"" . $self->data_dir . "\"");
 	PostgreSQL::Test::Utils::system_or_bail('pg_checksums', '-D',
 		$self->data_dir, '-d');
 	return;
