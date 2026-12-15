@@ -1045,6 +1045,22 @@ jobs:
       - *pip_install_psutil_step
       - *resmon_start_step
 
+      # TESTING: Windows Update updates Defender during the job, although the
+      # image disables it.  Record the state of the involved services at the
+      # start, and the events showing what happened at the end.
+      - &windows_update_state_step
+        name: Record Windows Update and Defender state
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-summary | Out-Null
+          & {
+            Get-Service wuauserv, UsoSvc, WaaSMedicSvc, WinDefend -ErrorAction SilentlyContinue |
+              Format-Table -AutoSize Name, Status, StartType
+            Get-MpComputerStatus |
+              Format-List AMProductVersion, AMEngineVersion, AntivirusSignatureVersion, AMRunningMode, RealTimeProtectionEnabled
+          } | Out-String -Width 300 | Tee-Object -FilePath ci-summary/windows-update-start.txt
+
       - name: Sysinfo
         run: |
           echo Number of logical processors: %NUMBER_OF_PROCESSORS%
@@ -1209,6 +1225,47 @@ jobs:
 
       - *resmon_stop_step
       - wait: resmon
+      - &windows_update_events_step
+        name: Collect Windows Update and Defender events
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+          $time = @{n = 'UTC'; e = { $_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss') }}
+          function Show-Events($filter, $match) {
+            Get-WinEvent -FilterHashtable ($filter + @{StartTime = $boot}) -ErrorAction SilentlyContinue |
+              Where-Object { -not $match -or $_.Message -match $match } |
+              Sort-Object TimeCreated |
+              Format-Table -Wrap -AutoSize $time, Id, Message
+          }
+          & {
+            "booted at $($boot.ToUniversalTime().ToString('HH:mm:ss')) UTC"
+            Get-Service wuauserv, UsoSvc, WaaSMedicSvc, WinDefend -ErrorAction SilentlyContinue |
+              Format-Table -AutoSize Name, Status, StartType
+            Get-MpComputerStatus |
+              Format-List AMProductVersion, AMEngineVersion, AntivirusSignatureVersion
+            '== Scheduled tasks run since boot'
+            Get-ScheduledTask |
+              Where-Object { $_.TaskPath -match 'WindowsUpdate|UpdateOrchestrator|Windows Defender|WaaSMedic' } |
+              ForEach-Object {
+                $info = $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+                if ($info -and $info.LastRunTime -gt $boot) {
+                  [pscustomobject]@{
+                    Task = $_.TaskPath + $_.TaskName
+                    UTC = $info.LastRunTime.ToUniversalTime().ToString('HH:mm:ss')
+                    Result = $info.LastTaskResult
+                  }
+                }
+              } | Format-Table -AutoSize
+            '== Windows Update client'
+            Show-Events @{LogName = 'Microsoft-Windows-WindowsUpdateClient/Operational'}
+            '== Defender'
+            Show-Events @{LogName = 'Microsoft-Windows-Windows Defender/Operational'}
+            '== Services'
+            Show-Events @{LogName = 'System'; ProviderName = 'Service Control Manager'} 'Update|Defender|Antivirus|Medic|Orchestrator'
+          } | Out-String -Width 300 | Tee-Object -FilePath ci-summary/windows-update-events.txt
+
       - *job_summary_step
       - *upload_job_summary_step
 
@@ -1263,6 +1320,8 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: python src/tools/ci/resmon.py record --output ci-summary/resource-usage --stop-file resource-usage.stop --process-io 5
+
+      - *windows_update_state_step
 
       # The pre-existing msys install is on C:\, often a rather slow system
       # disk, whereas the workspace is often on a faster, ephemeral disk.
@@ -1341,6 +1400,8 @@ jobs:
 
       - *resmon_stop_step
       - wait: resmon
+      - *windows_update_events_step
+
       - *job_summary_step
       - *upload_job_summary_step
 
