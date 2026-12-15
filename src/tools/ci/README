@@ -93,7 +93,10 @@ with the job and step timings from the GitHub API, using
 It also uploads summary.html, a self-contained version of the summary that
 includes the plots and the runtime of each test in each job, and links to it
 from the run's summary page.  The resource usage plot of each job shows which
-tests ran when, hovering over a test shows its name.
+tests ran when, hovering over a test shows its name.  The "Open in Perfetto"
+button in summary.html shows the phases, steps, tests and resource usage of
+all jobs, and the core files written on macOS, on a common, zoomable time
+axis in https://ui.perfetto.dev.
 
 
 Controlling which runners CI uses
