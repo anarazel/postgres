@@ -4,8 +4,10 @@
 # postgres, to see how well the machine is utilized and what limits it.
 #
 #   resmon.py record --output PREFIX --stop-file FILE [--interval SECONDS]
+#                    [--process-io SECONDS]
 #       Sample until FILE exists, then write PREFIX.csv and print, and write
-#       to PREFIX-summary.txt, the totals.
+#       to PREFIX-summary.txt, the totals.  With --process-io, also record
+#       the processes doing the most I/O to PREFIX-process-io.csv.
 #   resmon.py stop FILE
 #       Make a running "record" stop.
 #   resmon.py plot CSV PNG
@@ -59,6 +61,41 @@ def sample(psutil, start):
     return row
 
 
+# Processes reading or writing less than this between two samples of the
+# per-process I/O are not recorded
+PROCESS_IO_THRESHOLD = 1024 * 1024
+
+
+def sample_process_io(psutil, prev, now, out):
+    """Append the I/O of each process since the previous sample to out, if
+    it exceeds PROCESS_IO_THRESHOLD, and return the current counters, by
+    (pid, create time).  With prev None, only the counters are returned."""
+    cur = {}
+    for p in psutil.process_iter(['name', 'create_time']):
+        try:
+            io = p.io_counters()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        key = (p.pid, p.info['create_time'])
+        cur[key] = io
+        if prev is None:
+            continue
+        # processes started since the previous sample did all their I/O since
+        old = prev.get(key)
+        delta = {k: getattr(io, k) - (getattr(old, k) if old else 0)
+                 for k in ('read_bytes', 'write_bytes', 'read_count', 'write_count')}
+        if delta['read_bytes'] < PROCESS_IO_THRESHOLD and \
+                delta['write_bytes'] < PROCESS_IO_THRESHOLD:
+            continue
+        try:
+            cmdline = ' '.join(p.cmdline())[:300]
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            cmdline = ''
+        out.append(dict(time=round(now, 3), pid=p.pid, name=p.info['name'],
+                        **delta, cmdline=cmdline))
+    return cur
+
+
 def record(args):
     import psutil
 
@@ -67,17 +104,34 @@ def record(args):
     if os.path.dirname(args.output):
         os.makedirs(os.path.dirname(args.output), exist_ok=True)
 
+    # Per-process I/O, if requested and supported, e.g. not on macOS
+    process_io = args.process_io and hasattr(psutil.Process, 'io_counters')
+    proc_rows = []
+    if process_io:
+        proc_prev = sample_process_io(psutil, None, time.time(), proc_rows)
+        proc_next = time.monotonic() + args.process_io
+
     start = time.monotonic()
     rows = [sample(psutil, start)]
     while not os.path.exists(args.stop_file):
         time.sleep(args.interval)
         rows.append(sample(psutil, start))
+        if process_io and time.monotonic() >= proc_next:
+            proc_prev = sample_process_io(psutil, proc_prev, time.time(), proc_rows)
+            proc_next += args.process_io
     os.unlink(args.stop_file)
 
     with open(args.output + '.csv', 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
+    if process_io:
+        with open(args.output + '-process-io.csv', 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=['time', 'pid', 'name', 'read_bytes',
+                                              'write_bytes', 'read_count',
+                                              'write_count', 'cmdline'])
+            w.writeheader()
+            w.writerows(proc_rows)
 
     first, last = rows[0], rows[-1]
     wall = last['t'] - first['t']
@@ -105,6 +159,19 @@ def record(args):
             100 * (last['disk_busy_time'] - first['disk_busy_time']) / 1000 / wall
             if wall else 0))
     lines.append('processes: max {}'.format(max(r['processes'] for r in rows)))
+    if process_io:
+        # Per-process I/O counts all reads and writes, including those
+        # served by the page cache, not just disk I/O
+        totals = {}
+        for r in proc_rows:
+            t = totals.setdefault((r['pid'], r['name']), [0, 0, r['cmdline']])
+            t[0] += r['read_bytes']
+            t[1] += r['write_bytes']
+        lines.append('processes reading or writing the most:')
+        for (pid, name), (rd, wr, cmdline) in sorted(
+                totals.items(), key=lambda x: -max(x[1][0], x[1][1]))[:20]:
+            lines.append('  read {:.0f} MB, written {:.0f} MB: {} (pid {}) {}'.format(
+                rd / 1e6, wr / 1e6, name, pid, cmdline[:120]))
 
     with open(args.output + '-summary.txt', 'w') as f:
         for l in lines:
@@ -318,6 +385,9 @@ def main():
     p.add_argument('--stop-file', required=True)
     p.add_argument('--interval', type=float, default=1.0,
                    help='sample interval in seconds')
+    p.add_argument('--process-io', type=float, default=0, metavar='SECONDS',
+                   help='also record the I/O of each process at this interval, '
+                   'to PREFIX-process-io.csv')
     p.set_defaults(func=record)
 
     p = sub.add_parser('stop', help='stop a recording')
