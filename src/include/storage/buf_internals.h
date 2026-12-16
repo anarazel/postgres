@@ -601,7 +601,7 @@ extern Buffer GetBufferFromRing(BufferAccessStrategy strategy, uint64 *victim_st
 extern void SetCurrentRingBuffer(BufferAccessStrategy strategy, Buffer bufnum);
 extern Buffer GetBufferFromClocksweep(uint64 *victim_state);
 extern bool StrategyRejectBuffer(BufferAccessStrategy strategy,
-								 BufferDesc *buf, uint64 buf_state);
+								 Buffer bufnum, uint64 buf_state);
 
 extern int	StrategySyncStart(uint32 *complete_passes, uint32 *num_buf_alloc);
 extern void StrategyNotifyBgWriter(int bgwprocno);

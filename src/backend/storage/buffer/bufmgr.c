@@ -2669,6 +2669,12 @@ again:
 		Assert(buf_state & BM_TAG_VALID);
 		Assert(buf_state & BM_VALID);
 
+		if (from_ring && StrategyRejectBuffer(strategy, bufnum, buf_state))
+		{
+			UnpinBuffer(buf_hdr);
+			goto again;
+		}
+
 		/* Don't wait: a concurrent pinner may be waiting for us */
 		if (!BufferLockConditional(bufnum, buf_hdr, BUFFER_LOCK_SHARE_EXCLUSIVE))
 		{
@@ -2677,24 +2683,6 @@ again:
 			 * to get another one.
 			 */
 			UnpinBuffer(buf_hdr);
-			goto again;
-		}
-
-		/*
-		 * If using a nondefault strategy, and this victim came from the
-		 * strategy ring, let the strategy decide whether to reject it when
-		 * reusing it would require a WAL flush.  This only applies to
-		 * permanent buffers; unlogged buffers can have fake LSNs, so
-		 * XLogNeedsFlush() is not meaningful for them.
-		 *
-		 * We need to hold the content lock in at least share-exclusive mode
-		 * to safely inspect the page LSN, so this couldn't have been done
-		 * inside GetBufferFromRing().
-		 */
-		if (strategy && from_ring &&
-			StrategyRejectBuffer(strategy, buf_hdr, buf_state))
-		{
-			UnlockReleaseBuffer(bufnum);
 			goto again;
 		}
 

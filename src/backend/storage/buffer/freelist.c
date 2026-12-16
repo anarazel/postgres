@@ -659,29 +659,25 @@ IOContextForStrategy(BufferAccessStrategy strategy)
 /*
  * StrategyRejectBuffer -- consider rejecting a dirty buffer
  *
- * The caller must pass a dirty buffer selected from the strategy ring and
- * hold its content lock in at least share-exclusive mode so that we can
- * safely read the page LSN.
+ * The caller must pin the dirty ring buffer. The LSN sampled here is only
+ * a hint for choosing a victim. Writeout enforces WAL ordering using the
+ * LSN of the locked page.
  *
  * Only the bulk-read strategy rejects a victim: it prefers to try another
  * buffer rather than flush WAL to reuse this one. Return true to request a
  * new victim, or false to keep this one.
  */
 bool
-StrategyRejectBuffer(BufferAccessStrategy strategy, BufferDesc *buf, uint64 buf_state)
+StrategyRejectBuffer(BufferAccessStrategy strategy, Buffer bufnum, uint64 buf_state)
 {
 	Assert(strategy);
-	Assert(BufferIsLockedByMeInMode(BufferDescriptorGetBuffer(buf),
-									BUFFER_LOCK_SHARE_EXCLUSIVE) ||
-		   BufferIsLockedByMeInMode(BufferDescriptorGetBuffer(buf),
-									BUFFER_LOCK_EXCLUSIVE));
 
 	/* We only do this in bulkread mode */
 	if (strategy->btype != BAS_BULKREAD)
 		return false;
 
 	/* Don't muck with behavior of normal buffer-replacement strategy */
-	if (strategy->buffers[strategy->current] != BufferDescriptorGetBuffer(buf))
+	if (strategy->buffers[strategy->current] != bufnum)
 		return false;
 
 	/*
@@ -693,7 +689,7 @@ StrategyRejectBuffer(BufferAccessStrategy strategy, BufferDesc *buf, uint64 buf_
 	if (!(buf_state & BM_PERMANENT))
 		return false;
 
-	if (!XLogNeedsFlush(BufferGetLSN(buf)))
+	if (!XLogNeedsFlush(BufferGetLSNAtomic(bufnum)))
 		return false;
 
 	/*
