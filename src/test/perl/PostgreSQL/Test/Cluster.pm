@@ -300,7 +300,7 @@ Returns 1 if successful, 0 on failure.
 sub is_alive
 {
 	my ($self) = @_;
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	my $ret = PostgreSQL::Test::Utils::system_log(
 		'pg_isready',
@@ -501,7 +501,7 @@ If options are supplied, return the list of values.
 sub config_data
 {
 	my ($self, @options) = @_;
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	my ($stdout, $stderr);
 	my $result =
@@ -633,7 +633,7 @@ sub init
 	my $pgdata = $self->data_dir;
 	my $host = $self->host;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	$params{allows_streaming} = 0 unless defined $params{allows_streaming};
 	$params{force_initdb} = 0 unless defined $params{force_initdb};
@@ -891,7 +891,7 @@ sub backup
 	my $backup_path = $self->backup_dir . '/' . $backup_name;
 	my $name = $self->name;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	note("Taking pg_basebackup $backup_name from node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
@@ -1050,7 +1050,7 @@ sub init_from_backup
 			  $root_node->backup_dir . '/' . $prior_backup_name;
 		}
 
-		local %ENV = $self->_get_env();
+		my $env_guard = $self->_local_env();
 		my @combineargs = ('pg_combinebackup', '--debug');
 		if (exists $params{tablespace_map})
 		{
@@ -1260,7 +1260,7 @@ sub start
 	# Temporarily unset PGAPPNAME so that the server doesn't
 	# inherit it.  Otherwise this could affect libpqwalreceiver
 	# connections in confusing ways.
-	local %ENV = $self->_get_env(PGAPPNAME => undef);
+	my $env_guard = $self->_local_env(PGAPPNAME => undef);
 
 	# Note: We set the cluster_name here, not in postgresql.conf (in
 	# sub init) so that it does not get copied to standbys.
@@ -1308,7 +1308,7 @@ sub kill9
 	my $name = $self->name;
 	return unless defined $self->{_pid};
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	note("### Killing node \"$name\" using signal 9");
 	kill(9, $self->{_pid});
@@ -1341,7 +1341,7 @@ sub stop
 	my $name = $self->name;
 	my $ret;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	$mode = 'fast' unless defined $mode;
 	return 1 unless defined $self->{_pid};
@@ -1384,7 +1384,7 @@ sub reload
 	my $pgdata = $self->data_dir;
 	my $name = $self->name;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	note("### Reloading node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
@@ -1432,7 +1432,7 @@ sub restart
 	my $name = $self->name;
 	my $ret;
 
-	local %ENV = $self->_get_env(PGAPPNAME => undef);
+	my $env_guard = $self->_local_env(PGAPPNAME => undef);
 
 	note("### Restarting node \"$name\"");
 
@@ -1491,7 +1491,7 @@ sub promote
 	my $logfile = $self->logfile;
 	my $name = $self->name;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	note("### Promoting node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
@@ -1518,7 +1518,7 @@ sub logrotate
 	my $logfile = $self->logfile;
 	my $name = $self->name;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	note("### Rotating log in node \"$name\"");
 	PostgreSQL::Test::Utils::system_or_bail(
@@ -1846,7 +1846,7 @@ sub _set_pg_version
 		# version information, below, or die trying
 	}
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	# We only want the version field
 	my $version_line = qx{$pg_config --version};
@@ -1886,9 +1886,7 @@ sub _connection_tag
 # (DY)LD_LIBRARY_PATH correctly set when there is an install path set for
 # the node.
 #
-# Routines that call Postgres binaries need to call this routine like this:
-#
-#    local %ENV = $self->_get_env([%extra_settings]);
+# Routines that call Postgres binaries apply it with _local_env(), see below.
 #
 # A copy of the environment is taken and node's host and port settings are
 # added as PGHOST and PGPORT, then the extra settings (if any) are applied.
@@ -1952,6 +1950,40 @@ sub _get_env
 		}
 	}
 	return (%inst_env);
+}
+
+# Private routine to change the environment to what _get_env() returns for
+# the same arguments, until the returned object is destroyed, typically when
+# it goes out of scope:
+#
+#    my $env_guard = $self->_local_env([%extra_settings]);
+#
+# Unlike "local %ENV = $self->_get_env(...)", this only changes the variables
+# that differ.  Replacing all of %ENV sets every variable again, twice, which
+# is expensive on Windows.
+sub _local_env
+{
+	my $self = shift;
+	my %new = $self->_get_env(@_);
+	my %saved;
+
+	# Remember whether each variable existed, and its value, which can be
+	# undefined if a test assigned undef to it.
+	foreach my $k (grep { !exists $new{$_} } keys %ENV)
+	{
+		$saved{$k} = [ 1, delete $ENV{$k} ];
+	}
+	while (my ($k, $v) = each %new)
+	{
+		my $cur = $ENV{$k};
+
+		next
+		  if exists $ENV{$k}
+		  && (defined $cur ? defined $v && $cur eq $v : !defined $v);
+		$saved{$k} = [ exists $ENV{$k}, $cur ];
+		$ENV{$k} = $v;
+	}
+	return bless \%saved, 'PostgreSQL::Test::Cluster::EnvGuard';
 }
 
 =pod
@@ -2193,7 +2225,7 @@ sub safe_psql
 {
 	my ($self, $dbname, $sql, %params) = @_;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	my ($stdout, $stderr);
 
@@ -2312,7 +2344,7 @@ sub psql
 {
 	my ($self, $dbname, $sql, %params) = @_;
 
-	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
+	my $env_guard = $self->_local_env(PGAPPNAME => _connection_tag());
 
 	my $stdout = $params{stdout};
 	my $stderr = $params{stderr};
@@ -2531,7 +2563,7 @@ sub background_psql
 {
 	my ($self, $dbname, %params) = @_;
 
-	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
+	my $env_guard = $self->_local_env(PGAPPNAME => _connection_tag());
 
 	my $replication = $params{replication};
 	my $timeout = undef;
@@ -2605,28 +2637,31 @@ sub interactive_psql
 {
 	my ($self, $dbname, %params) = @_;
 
-	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
-
 	# Since the invoked psql will believe it's interactive, it will use
 	# readline/libedit if available.  We need to adjust some environment
 	# settings to prevent unwanted side-effects.
+	my $env_guard = $self->_local_env(
+		PGAPPNAME => _connection_tag(),
 
-	# Developers would not appreciate tests adding a bunch of junk to
-	# their ~/.psql_history, so redirect readline history somewhere else.
-	# If the calling script doesn't specify anything, just bit-bucket it.
-	$ENV{PSQL_HISTORY} = $params{history_file} || '/dev/null';
+		# Developers would not appreciate tests adding a bunch of junk to
+		# their ~/.psql_history, so redirect readline history somewhere
+		# else.  If the calling script doesn't specify anything, just
+		# bit-bucket it.
+		PSQL_HISTORY => $params{history_file} || '/dev/null',
 
-	# Another pitfall for developers is that they might have a ~/.inputrc
-	# file that changes readline's behavior enough to affect the test.
-	# So ignore any such file.
-	$ENV{INPUTRC} = '/dev/null';
+		# Another pitfall for developers is that they might have a
+		# ~/.inputrc file that changes readline's behavior enough to affect
+		# the test.  So ignore any such file.
+		INPUTRC => '/dev/null',
 
-	# Unset TERM so that readline/libedit won't use any terminal-dependent
-	# escape sequences; that leads to way too many cross-version variations
-	# in the output.
-	delete $ENV{TERM};
-	# Some versions of readline inspect LS_COLORS, so for luck unset that too.
-	delete $ENV{LS_COLORS};
+		# Unset TERM so that readline/libedit won't use any
+		# terminal-dependent escape sequences; that leads to way too many
+		# cross-version variations in the output.
+		TERM => undef,
+
+		# Some versions of readline inspect LS_COLORS, so for luck unset
+		# that too.
+		LS_COLORS => undef);
 
 	my @psql_params = (
 		$self->installed_command('psql'),
@@ -2887,7 +2922,7 @@ sub poll_query_until
 {
 	my ($self, $dbname, $query, $expected) = @_;
 
-	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
+	my $env_guard = $self->_local_env(PGAPPNAME => _connection_tag());
 
 	$expected = 't' unless defined($expected);    # default value
 
@@ -2955,7 +2990,7 @@ sub _poll_in_session
 	# \watch's m[in_rows] option was added in 17
 	return (undef, undef) if $self->pg_version < 17;
 
-	local %ENV = $self->_get_env(PGAPPNAME => _connection_tag());
+	my $env_guard = $self->_local_env(PGAPPNAME => _connection_tag());
 
 	# The query needs to return a single row containing true, as with
 	# poll_query_until().  Each unsuccessful attempt outputs a line, the first
@@ -3014,7 +3049,7 @@ sub command_ok
 
 	my $self = shift;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	PostgreSQL::Test::Utils::command_ok(@_);
 	return;
@@ -3034,7 +3069,7 @@ sub command_fails
 
 	my $self = shift;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	PostgreSQL::Test::Utils::command_fails(@_);
 	return;
@@ -3054,7 +3089,7 @@ sub command_like
 
 	my $self = shift;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	PostgreSQL::Test::Utils::command_like(@_);
 	return;
@@ -3074,7 +3109,7 @@ sub command_fails_like
 
 	my $self = shift;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	PostgreSQL::Test::Utils::command_fails_like(@_);
 	return;
@@ -3094,7 +3129,7 @@ sub command_ok_or_fails_like
 
 	my $self = shift;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	return PostgreSQL::Test::Utils::command_ok_or_fails_like(@_);
 }
@@ -3114,7 +3149,7 @@ sub command_checks_all
 
 	my $self = shift;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	PostgreSQL::Test::Utils::command_checks_all(@_);
 	return;
@@ -3135,7 +3170,7 @@ sub issues_sql_like
 
 	my ($self, $cmd, $expected_sql, $test_name) = @_;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	my $log_location = -s $self->logfile;
 
@@ -3162,7 +3197,7 @@ sub issues_sql_unlike
 
 	my ($self, $cmd, $unexpected_sql, $test_name) = @_;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	my $log_location = -s $self->logfile;
 
@@ -3279,7 +3314,7 @@ sub run_log
 {
 	my $self = shift;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	return PostgreSQL::Test::Utils::run_log(@_);
 }
@@ -3982,7 +4017,7 @@ sub pg_recvlogical_upto
 	my ($self, $dbname, $slot_name, $endpos, $timeout_secs, %plugin_options)
 	  = @_;
 
-	local %ENV = $self->_get_env();
+	my $env_guard = $self->_local_env();
 
 	my ($stdout, $stderr);
 
@@ -4291,6 +4326,31 @@ package PostgreSQL::Test::Cluster::V_10
 use parent -norequire, qw(PostgreSQL::Test::Cluster::V_11);
 
 # https://www.postgresql.org/docs/10/release-10.html
+
+########################################################################
+
+# Restores the environment variables _local_env() changed when destroyed.
+package PostgreSQL::Test::Cluster::EnvGuard
+  ;    ## no critic (ProhibitMultiplePackages)
+
+sub DESTROY
+{
+	my $saved = shift;
+
+	while (my ($k, $old) = each %$saved)
+	{
+		my ($existed, $v) = @$old;
+
+		if ($existed)
+		{
+			$ENV{$k} = $v;
+		}
+		else
+		{
+			delete $ENV{$k};
+		}
+	}
+}
 
 ########################################################################
 
