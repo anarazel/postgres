@@ -941,11 +941,12 @@ jobs:
         env:
           # ulimit -n: the default of 256 is pretty low
           #
-          # MESON_TESTTHREADS: with one test per CPU, about a fifth of the CPU
-          # time stays idle, so run one more test than there are CPUs
+          # MESON_TESTTHREADS: TESTING: run about 1.5 tests per CPU, rounded
+          # up, as with one more test than there are CPUs a quarter of the CPU
+          # time stays idle on the 5-CPU runners
           ADDITIONAL_SETUP: |
             ulimit -n 1024
-            export MESON_TESTTHREADS=$(( $(sysctl -n hw.ncpu) + 1 ))
+            export MESON_TESTTHREADS=$(( ($(sysctl -n hw.ncpu) * 3 + 1) / 2 ))
         run: *meson_test_world_cmd
 
       - name: Stop powermetrics
@@ -1207,6 +1208,42 @@ jobs:
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
+      # TESTING: find out why file operations are slow on the larger runners.
+      - name: Disk info
+        shell: pwsh
+        run: |
+          echo ::group::volumes
+          Get-Volume | Format-Table -AutoSize | Out-String -Width 200
+          Get-Disk | Format-Table -AutoSize | Out-String -Width 200
+          Get-PhysicalDisk | Format-Table DeviceId,FriendlyName,MediaType,BusType,Size -AutoSize | Out-String -Width 200
+          Get-PhysicalDisk | Get-StorageAdvancedProperty | Format-Table -AutoSize | Out-String -Width 200
+          echo ::endgroup::
+          echo ::group::ntfs
+          fsutil fsinfo ntfsinfo C:
+          fsutil 8dot3name query C:
+          fsutil behavior query disablelastaccess
+          echo ::endgroup::
+          echo ::group::filters
+          fltmc filters
+          fltmc instances -v C:
+          echo ::endgroup::
+
+      - name: Start disk counters
+        id: diskperf
+        background: true
+        shell: pwsh
+        run: |
+          $counters = '\PhysicalDisk(*)\Avg. Disk sec/Write', '\PhysicalDisk(*)\Avg. Disk sec/Read',
+            '\PhysicalDisk(*)\Disk Writes/sec', '\PhysicalDisk(*)\Disk Write Bytes/sec',
+            '\PhysicalDisk(*)\Disk Reads/sec', '\PhysicalDisk(*)\Avg. Disk Queue Length',
+            '\PhysicalDisk(*)\% Idle Time', '\Cache\Dirty Pages', '\Cache\Lazy Write Flushes/sec',
+            '\Cache\Lazy Write Pages/sec', '\Cache\Data Flushes/sec'
+          Get-Counter -Counter $counters -SampleInterval 5 -Continuous | ForEach-Object {
+            $t = $_.Timestamp.ToString('o')
+            $_.CounterSamples | ForEach-Object { "$t`t$($_.Path)`t$($_.CookedValue)" } | Add-Content diskperf.txt
+            if (Test-Path diskperf.stop) { exit 0 }
+          }
+
       - name: Test world
         env:
           # As described at the top of the task, split the tests across two
@@ -1222,6 +1259,83 @@ jobs:
             if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
             set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
         run: *meson_test_world_cmd
+
+      - name: Stop disk counters
+        if: ${{ always() }}
+        run: echo >diskperf.stop
+
+      - wait: diskperf
+
+      - name: Summarize disk counters
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import collections, statistics
+          vals = collections.defaultdict(list)
+          for l in open('diskperf.txt'):
+              t, path, v = l.rstrip('\n').split('\t')
+              vals[path.split('\\', 3)[-1]].append(float(v))
+          print(f'{max(len(v) for v in vals.values())} samples, 5s apart, during the tests')
+          for path, v in vals.items():
+              v = sorted(v)
+              print(f'{path:60} median {statistics.median(v):12.4f}  p90 {v[int(len(v) * 0.9)]:12.4f}  max {v[-1]:12.4f}')
+
+      # Time copying and deleting the initdb template, as each TAP test does,
+      # one at a time and 16 at a time, on the workspace's volume, on ReFS and
+      # NTFS formatted VHDX files there, and on C: and D: if they are other
+      # volumes.
+      - name: Disk benchmark
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import os, statistics, subprocess, time
+          script = []
+          for letter, fs in (('R', 'refs'), ('N', 'ntfs')):
+              vhd = os.path.abspath(f'bench-{fs}.vhdx')
+              script += [f'create vdisk file="{vhd}" maximum=40000 type=expandable', f'select vdisk file="{vhd}"',
+                         'attach vdisk', 'create partition primary', f'format fs={fs} quick label=bench{fs}',
+                         f'assign letter={letter}']
+          open('diskpart.txt', 'w').write('\n'.join(script) + '\n')
+          subprocess.run(['diskpart', '/s', 'diskpart.txt'], check=True)
+          src = os.path.abspath(r'build\tmp_install\initdb-template')
+          nfiles = sum(len(f) for _, _, f in os.walk(src))
+          nbytes = sum(os.path.getsize(os.path.join(d, x)) for d, _, f in os.walk(src) for x in f)
+          print(f'template: {nfiles} files, {nbytes / 2**20:.0f} MB')
+          ws = os.path.splitdrive(os.getcwd())[0].upper()
+          targets = {f'{ws} (workspace)': os.path.abspath('disktest'), 'ReFS VHDX': r'R:\disktest', 'NTFS VHDX': r'N:\disktest'}
+          for drive in ('C:', 'D:'):
+              if drive != ws and os.path.exists(drive + '\\'):
+                  targets[drive] = drive + r'\disktest'
+          copy = lambda dst: subprocess.Popen(['robocopy', '/E', '/NJS', '/NJH', '/NFL', '/NDL', '/NP', src, dst], stdout=subprocess.DEVNULL)
+          def check(p):
+              if p.wait() >= 8:
+                  raise RuntimeError(f'robocopy failed with exit code {p.returncode}')
+          delete = lambda d: subprocess.Popen(['cmd', '/c', 'rmdir', '/s', '/q', d])
+          def deleted(p, d):
+              p.wait()
+              if os.path.exists(d):
+                  raise RuntimeError(f'could not delete {d}')
+          res = {t: {'copy': [], 'delete': []} for t in targets}
+          for i in range(5):
+              for t, d in targets.items():
+                  start = time.monotonic()
+                  check(copy(rf'{d}\s{i}'))
+                  res[t]['copy'].append(time.monotonic() - start)
+                  start = time.monotonic()
+                  deleted(delete(rf'{d}\s{i}'), rf'{d}\s{i}')
+                  res[t]['delete'].append(time.monotonic() - start)
+          for t, d in targets.items():
+              start = time.monotonic()
+              for p in [copy(rf'{d}\p{i}') for i in range(16)]:
+                  check(p)
+              res[t]['copy16'] = time.monotonic() - start
+              start = time.monotonic()
+              for i, p in [(i, delete(rf'{d}\p{i}')) for i in range(16)]:
+                  deleted(p, rf'{d}\p{i}')
+              res[t]['delete16'] = time.monotonic() - start
+          print(f'{"":16} {"copy, 1 at a time":>18} {"delete, 1 at a time":>20} {"16 copies at once":>18} {"16 deletes at once":>19}')
+          for t, r in res.items():
+              print(f'{t:16} {statistics.median(r["copy"]):17.2f}s {statistics.median(r["delete"]):19.2f}s {r["copy16"]:17.2f}s {r["delete16"]:18.2f}s')
 
       - *resmon_stop_step
       - wait: resmon
