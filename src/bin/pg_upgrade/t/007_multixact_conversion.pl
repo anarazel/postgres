@@ -377,7 +377,16 @@ my $old_version;
 		install_path => $ENV{oldinstall});
 	my $new = PostgreSQL::Test::Cluster->new("${tag}_newnode");
 
-	$old->init(extra => ['-k']);
+	# Checksums are now enabled by default, but weren't before 18, so pass
+	# '-k' to initdb on older versions so that upgrades work.
+	if (defined($ENV{oldinstall}))
+	{
+		$old->init(extra => ['-k']);
+	}
+	else
+	{
+		$old->init();
+	}
 
 	$old_version = $old->pg_version;
 	note "old installation is version $old_version\n";
