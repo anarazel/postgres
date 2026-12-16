@@ -41,9 +41,13 @@ backend_link_args = []
 backend_link_depends = []
 
 
-# On Windows also make the backend depend on dbghelp, for backtrace support
+# On Windows also make the backend depend on dbghelp, for backtrace support.
+# Delay-load it, so that only processes printing a backtrace load it and the
+# DLLs it depends on, rather than every process at startup.
 if host_system == 'windows' and cc.get_id() == 'msvc'
   backend_build_deps += cc.find_library('dbghelp')
+  backend_build_deps += cc.find_library('delayimp')
+  backend_link_args += '/DELAYLOAD:dbghelp.dll'
 endif
 
 
