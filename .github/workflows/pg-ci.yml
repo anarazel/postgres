@@ -1029,6 +1029,12 @@ jobs:
         -Dssl=openssl
         -Dtap_tests=enabled
 
+      # Newer versions of Strawberry Perl put ccache into PATH, which meson
+      # would then use, unless the compiler is specified explicitly.  As the
+      # cache isn't kept between runs, ccache would only add overhead.
+      CC: cl
+      CXX: cl
+
     defaults:
       run:
         shell: cmd
