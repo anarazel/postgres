@@ -302,7 +302,6 @@ static uint32 MaxProportionalPins;
 
 static WritebackContext BackendWritebackContext;
 
-static void ReservePrivateRefCountEntry(void);
 static PrivateRefCountEntry *NewPrivateRefCountEntry(Buffer buffer);
 static PrivateRefCountEntry *GetPrivateRefCountEntry(Buffer buffer, bool do_move);
 static inline int32 GetPrivateRefCount(Buffer buffer);
@@ -337,7 +336,7 @@ const ResourceOwnerDesc buffer_resowner_desc =
  * entry. This has to be called before using NewPrivateRefCountEntry() to fill
  * a new entry - but it's perfectly fine to not use a reserved entry.
  */
-static void
+void
 ReservePrivateRefCountEntry(void)
 {
 	/* Already reserved (or freed), nothing to do */
@@ -2628,16 +2627,9 @@ static Buffer
 GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 {
 	BufferDesc *buf_hdr;
-	Buffer		buf;
+	Buffer		bufnum;
 	uint64		buf_state;
 	bool		from_ring;
-
-	/*
-	 * Ensure, before we pin a victim buffer, that there's a free refcount
-	 * entry and resource owner slot for the pin.
-	 */
-	ReservePrivateRefCountEntry();
-	ResourceOwnerEnlarge(CurrentResourceOwner);
 
 	/* we return here if a prospective victim buffer gets used concurrently */
 again:
@@ -2648,26 +2640,22 @@ again:
 	 * buffer; otherwise, or if the ring cannot provide one, get a buffer from
 	 * shared buffers using the clock sweep and record it in the ring.
 	 */
-	buf_hdr = NULL;
-	from_ring = false;
+	bufnum = InvalidBuffer;
 	if (strategy)
+		bufnum = GetBufferFromRing(strategy, &buf_state);
+	from_ring = BufferIsValid(bufnum);
+	if (!from_ring)
 	{
-		buf_hdr = GetBufferFromRing(strategy, &buf_state);
-		if (buf_hdr)
-			from_ring = true;
-	}
-	if (!buf_hdr)
-	{
-		buf_hdr = GetBufferFromClocksweep(&buf_state);
+		bufnum = GetBufferFromClocksweep(&buf_state);
 		if (strategy)
-			AddBufferToRing(strategy, buf_hdr);
+			SetCurrentRingBuffer(strategy, bufnum);
 	}
-	buf = BufferDescriptorGetBuffer(buf_hdr);
+	buf_hdr = GetBufferDescriptor(bufnum - 1);
 
 	/*
 	 * We shouldn't have any other pins for this buffer.
 	 */
-	CheckBufferIsPinnedOnce(buf);
+	CheckBufferIsPinnedOnce(bufnum);
 
 	/*
 	 * If the buffer was dirty, try to write it out.  There is a race
@@ -2682,7 +2670,7 @@ again:
 		Assert(buf_state & BM_VALID);
 
 		/* Don't wait: a concurrent pinner may be waiting for us */
-		if (!BufferLockConditional(buf, buf_hdr, BUFFER_LOCK_SHARE_EXCLUSIVE))
+		if (!BufferLockConditional(bufnum, buf_hdr, BUFFER_LOCK_SHARE_EXCLUSIVE))
 		{
 			/*
 			 * Someone else has locked the buffer, so give it up and loop back
@@ -2706,13 +2694,13 @@ again:
 		if (strategy && from_ring &&
 			StrategyRejectBuffer(strategy, buf_hdr, buf_state))
 		{
-			UnlockReleaseBuffer(buf);
+			UnlockReleaseBuffer(bufnum);
 			goto again;
 		}
 
 		/* OK, do the I/O */
 		FlushBuffer(buf_hdr, NULL, IOOBJECT_RELATION, io_context);
-		BufferLockUnlock(buf, buf_hdr);
+		BufferLockUnlock(bufnum, buf_hdr);
 
 		ScheduleBufferTagForWriteback(&BackendWritebackContext, io_context,
 									  &buf_hdr->tag);
@@ -2741,10 +2729,10 @@ again:
 	Assert(BUF_STATE_GET_REFCOUNT(buf_state) == 1);
 	Assert(!(buf_state & (BM_TAG_VALID | BM_VALID | BM_DIRTY)));
 
-	CheckBufferIsPinnedOnce(buf);
+	CheckBufferIsPinnedOnce(bufnum);
 #endif
 
-	return buf;
+	return bufnum;
 }
 
 /*

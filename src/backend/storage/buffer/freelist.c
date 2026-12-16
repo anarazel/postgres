@@ -160,17 +160,15 @@ ClockSweepTick(void)
 	return victim;
 }
 
-/*
- *	Return a buffer from clock sweep, pinned and marked as owned using
- *	TrackNewBufferPin(). It is the caller's responsibility to make sure the
- *	buffer ownership can be tracked.
- */
-BufferDesc *
-GetBufferFromClocksweep(uint64 *buf_state)
+/* Return a pinned clock-sweep candidate and its state when pinned */
+Buffer
+GetBufferFromClocksweep(uint64 *victim_state)
 {
-	BufferDesc *buf;
-	int			bgwprocno;
 	int			trycounter;
+	int			bgwprocno;
+
+	ReservePrivateRefCountEntry();
+	ResourceOwnerEnlarge(CurrentResourceOwner);
 
 	/*
 	 * Read bgwprocno only once: the bgwriter can change it concurrently. We
@@ -189,8 +187,9 @@ GetBufferFromClocksweep(uint64 *buf_state)
 	trycounter = NBuffers;
 	for (;;)
 	{
+		BufferDesc *buf;
 		uint64		old_buf_state;
-		uint64		local_buf_state;
+		uint64		buf_state;
 
 		buf = GetBufferDescriptor(ClockSweepTick());
 
@@ -201,7 +200,7 @@ GetBufferFromClocksweep(uint64 *buf_state)
 		old_buf_state = pg_atomic_read_u64(&buf->state);
 		for (;;)
 		{
-			local_buf_state = old_buf_state;
+			buf_state = old_buf_state;
 
 			/*
 			 * If the buffer is pinned or has a nonzero usage_count, we cannot
@@ -209,7 +208,7 @@ GetBufferFromClocksweep(uint64 *buf_state)
 			 * scanning.
 			 */
 
-			if (BUF_STATE_GET_REFCOUNT(local_buf_state) != 0)
+			if (BUF_STATE_GET_REFCOUNT(buf_state) != 0)
 			{
 				if (--trycounter == 0)
 				{
@@ -228,18 +227,18 @@ GetBufferFromClocksweep(uint64 *buf_state)
 			}
 
 			/* See equivalent code in PinBuffer() */
-			if (unlikely(local_buf_state & BM_LOCKED))
+			if (unlikely(buf_state & BM_LOCKED))
 			{
 				old_buf_state = WaitBufHdrUnlocked(buf);
 				continue;
 			}
 
-			if (BUF_STATE_GET_USAGECOUNT(local_buf_state) != 0)
+			if (BUF_STATE_GET_USAGECOUNT(buf_state) != 0)
 			{
-				local_buf_state -= BUF_USAGECOUNT_ONE;
+				buf_state -= BUF_USAGECOUNT_ONE;
 
 				if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
-												   local_buf_state))
+												   buf_state))
 				{
 					trycounter = NBuffers;
 					break;
@@ -248,17 +247,16 @@ GetBufferFromClocksweep(uint64 *buf_state)
 			else
 			{
 				/* pin the buffer if the CAS succeeds */
-				local_buf_state += BUF_REFCOUNT_ONE;
+				buf_state += BUF_REFCOUNT_ONE;
 
 				if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
-												   local_buf_state))
+												   buf_state))
 				{
-					/* Found a usable buffer */
-					*buf_state = local_buf_state;
+					Buffer		bufnum = BufferDescriptorGetBuffer(buf);
 
-					TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
-
-					return buf;
+					*victim_state = buf_state;
+					TrackNewBufferPin(bufnum);
+					return bufnum;
 				}
 			}
 		}
@@ -594,46 +592,35 @@ TryPinRingBuffer(BufferDesc *buf, uint64 *buf_state)
 	}
 }
 
-/*
- * GetBufferFromRing -- returns a buffer from the ring, or NULL if the
- *		ring is empty / not usable.
- *
- * The buffer is pinned and marked as owned, using TrackNewBufferPin(), before
- * returning.
- */
-BufferDesc *
-GetBufferFromRing(BufferAccessStrategy strategy, uint64 *buf_state)
+/* Return a pinned ring candidate, or InvalidBuffer if the slot is unusable */
+Buffer
+GetBufferFromRing(BufferAccessStrategy strategy, uint64 *victim_state)
 {
-	BufferDesc *buf;
 	Buffer		bufnum;
+	BufferDesc *buf;
 
-	/* Advance to next ring slot */
+	Assert(strategy);
 	if (++strategy->current >= strategy->nbuffers)
 		strategy->current = 0;
 
-	/*
-	 * If the slot hasn't been filled yet, tell the caller to allocate a new
-	 * buffer with the normal allocation strategy.  He will then fill this
-	 * slot by calling AddBufferToRing with the new buffer.
-	 */
 	bufnum = strategy->buffers[strategy->current];
 	if (bufnum == InvalidBuffer)
-		return NULL;
+		return InvalidBuffer;
 
 	buf = GetBufferDescriptor(bufnum - 1);
+	ReservePrivateRefCountEntry();
+	ResourceOwnerEnlarge(CurrentResourceOwner);
+	if (!TryPinRingBuffer(buf, victim_state))
+		return InvalidBuffer;
 
-	if (TryPinRingBuffer(buf, buf_state))
-		return buf;
-	return NULL;
+	return bufnum;
 }
 
-/*
- * AddBufferToRing -- add a buffer to the buffer ring
- */
+/* Store the selected buffer in the current ring slot */
 void
-AddBufferToRing(BufferAccessStrategy strategy, BufferDesc *buf)
+SetCurrentRingBuffer(BufferAccessStrategy strategy, Buffer bufnum)
 {
-	strategy->buffers[strategy->current] = BufferDescriptorGetBuffer(buf);
+	strategy->buffers[strategy->current] = bufnum;
 }
 
 /*
