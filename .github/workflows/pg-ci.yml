@@ -1189,6 +1189,9 @@ jobs:
           if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
           Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
 
+      # TESTING: compare a debug build with an optimized one (/O2), both with
+      # the debug CRT, on the same machine.  Slice 1 tests the debug build
+      # first, slice 2 the optimized one, to balance out order effects.
       - name: Configure
         run: |
           call "%VCVARSALL%" x64
@@ -1199,29 +1202,74 @@ jobs:
             --buildtype debug ^
             -Db_pch=true ^
             -DTAR=${{env.TAR}} ^
-            build
+            build || exit 1
+          meson setup ^
+            --backend ninja ^
+            ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
+            ${{env.MESON_FEATURES}} ^
+            --buildtype debugoptimized ^
+            -Db_vscrt=mdd ^
+            -Db_pch=true ^
+            -DTAR=${{env.TAR}} ^
+            build-opt
 
-      - name: Build
+      - name: Build (debug)
         run: |
           call "%VCVARSALL%" x64
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
-      - name: Test world
+      - name: Build (optimized)
+        run: |
+          call "%VCVARSALL%" x64
+          ninja -C build-opt ${{env.MBUILD_TARGET}} || exit 1
+          ninja -C build-opt -t missingdeps
+
+      - name: Test world (debug)
+        if: ${{ matrix.slice == 1 }}
         env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
           MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
-          # The tests find the OpenSSL DLLs via PATH, where other software on
-          # the image comes first with its own copies, e.g. MySQL.  Put the
-          # directory of the OpenSSL the build uses first, so the tests use
-          # it, and the DLLs are found without searching most of PATH.
           ADDITIONAL_SETUP: |
             if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
             set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
         run: *meson_test_world_cmd
+
+      - name: Test world (optimized)
+        if: ${{ !cancelled() }}
+        env:
+          MTEST_ARGS: --print-errorlogs --no-rebuild -C build-opt
+          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
+          ADDITIONAL_SETUP: |
+            if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
+            set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
+        run: *meson_test_world_cmd
+
+      - name: Test world (debug)
+        if: ${{ !cancelled() && matrix.slice == 2 }}
+        env:
+          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
+          ADDITIONAL_SETUP: |
+            if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
+            set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
+        run: *meson_test_world_cmd
+
+      - name: Compare debug and optimized test times
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import json
+          def load(d):
+              r = {}
+              for l in open(f'{d}/meson-logs/testlog.json'):
+                  t = json.loads(l)
+                  r[t['name']] = t['duration']
+              return r
+          dbg, opt = load('build'), load('build-opt')
+          names = sorted(set(dbg) & set(opt))
+          sd, so = sum(dbg[n] for n in names), sum(opt[n] for n in names)
+          print(f'{len(names)} tests, sum of durations: debug {sd:.0f}s, optimized {so:.0f}s ({100 * (so / sd - 1):+.1f}%)')
+          for n in sorted(names, key=lambda n: opt[n] - dbg[n])[:15]:
+              print(f'  {n:70} {dbg[n]:7.1f}s -> {opt[n]:7.1f}s')
 
       - *resmon_stop_step
       - wait: resmon
