@@ -38,8 +38,8 @@
  * We rely on system facilities for actually generating the numbers.
  * We support a number of sources:
  *
- * 1. OpenSSL's RAND_bytes()
- * 2. Windows' CryptGenRandom() function
+ * 1. OpenSSL's RAND_bytes(), except on Windows
+ * 2. Windows' BCryptGenRandom() function
  * 3. /dev/urandom
  *
  * Returns true on success, and false if none of the sources
@@ -50,7 +50,7 @@
 
 
 
-#ifdef USE_OPENSSL
+#if defined(USE_OPENSSL) && !defined(WIN32)
 
 #include <openssl/rand.h>
 
@@ -94,12 +94,12 @@ pg_strong_random(void *buf, size_t len)
 
 #elif WIN32
 
-#include <wincrypt.h>
 /*
- * Cache a global crypto provider that only gets freed when the process
- * exits, in case we need random numbers more than once.
+ * Use the system's RNG directly, rather than OpenSSL's, which otherwise would
+ * be initialized in every process, as random numbers are needed at the start
+ * of every process.
  */
-static HCRYPTPROV hProvider = 0;
+#include <bcrypt.h>
 
 void
 pg_strong_random_init(void)
@@ -110,28 +110,8 @@ pg_strong_random_init(void)
 bool
 pg_strong_random(void *buf, size_t len)
 {
-	if (hProvider == 0)
-	{
-		if (!CryptAcquireContext(&hProvider,
-								 NULL,
-								 MS_DEF_PROV,
-								 PROV_RSA_FULL,
-								 CRYPT_VERIFYCONTEXT | CRYPT_SILENT))
-		{
-			/*
-			 * On failure, set back to 0 in case the value was for some reason
-			 * modified.
-			 */
-			hProvider = 0;
-		}
-	}
-	/* Re-check in case we just retrieved the provider */
-	if (hProvider != 0)
-	{
-		if (CryptGenRandom(hProvider, len, buf))
-			return true;
-	}
-	return false;
+	return BCRYPT_SUCCESS(BCryptGenRandom(NULL, buf, (ULONG) len,
+										  BCRYPT_USE_SYSTEM_PREFERRED_RNG));
 }
 
 #else							/* not USE_OPENSSL or WIN32 */
