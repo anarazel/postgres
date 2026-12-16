@@ -1208,8 +1208,6 @@ jobs:
           # by prepending to MTEST_TARGET, but a more complicated solution
           # doesn't seem worth it.
           MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
-          ADDITIONAL_SETUP: |
-            call "%VCVARSALL%" x64
         run: *meson_test_world_cmd
 
       - *resmon_stop_step
