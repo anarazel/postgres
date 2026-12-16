@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WPR profile recording only CPU samples with their stacks, and the process,
+  thread and image load events needed to attribute and symbolize them.  Unlike
+  the built-in CPU profile it doesn't record context switches, which would
+  make a trace of a whole test run very large.
+
+  Usage: wpr -start cpu_sampling.wprp!CpuSampling -filemode
+-->
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="SystemCollector" Name="WPR CPU Sampling Collector">
+      <BufferSize Value="1024"/>
+      <Buffers Value="128"/>
+    </SystemCollector>
+    <SystemProvider Id="SystemProvider">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="SampledProfile"/>
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile"/>
+      </Stacks>
+    </SystemProvider>
+    <Profile Id="CpuSampling.Verbose.File" Name="CpuSampling"
+             Description="CPU samples with stacks" LoggingMode="File"
+             DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector">
+          <SystemProviderId Value="SystemProvider"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

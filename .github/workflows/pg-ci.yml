@@ -1207,6 +1207,21 @@ jobs:
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
+      # TESTING: record a CPU profile of the tests
+      - &windows_profile_start_step
+        name: Start CPU profile
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-profile | Out-Null
+          # Sample every 10 ms (in units of 100 ns), a tenth of the default
+          # rate, to keep the trace of a whole test run manageable.
+          wpr -setprofint 100000
+          if ($LASTEXITCODE) { throw "wpr -setprofint failed: $LASTEXITCODE" }
+          wpr -start src\tools\ci\cpu_sampling.wprp!CpuSampling -filemode
+          if ($LASTEXITCODE) { throw "wpr -start failed: $LASTEXITCODE" }
+          wpr -profint
+          exit 0
+
       - name: Test world
         env:
           # As described at the top of the task, split the tests across two
@@ -1222,6 +1237,41 @@ jobs:
             if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
             set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
         run: *meson_test_world_cmd
+
+      - &windows_profile_stop_step
+        name: Stop CPU profile
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          wpr -stop ci-profile\tests.etl -skipPdbGen
+          if ($LASTEXITCODE) { throw "wpr -stop failed: $LASTEXITCODE" }
+          Get-Item ci-profile\tests.etl | Select-Object Name, Length
+
+      - &windows_profile_fold_step
+        name: Fold CPU profile
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          _NT_SYMBOL_PATH: srv*${{ runner.temp }}\symbols*https://msdl.microsoft.com/download/symbols
+        run: |
+          dotnet run --project src/tools/ci/etl_fold -c Release -- ci-profile\tests.etl ci-profile\tests.folded.gz |
+            Tee-Object ci-profile\etl_fold.txt
+          if ($LASTEXITCODE) { throw "etl_fold failed: $LASTEXITCODE" }
+
+      # The trace, and the PDBs of the programs running most, to analyze the
+      # trace further.  MinGW builds have no PDBs.
+      - &windows_profile_upload_step
+        name: Upload CPU profile
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: profile-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ci-profile/
+            build/src/backend/postgres.pdb
+            build/src/interfaces/libpq/libpq.pdb
+            build/src/bin/psql/psql.pdb
+          if-no-files-found: warn
 
       - *resmon_stop_step
       - wait: resmon
@@ -1358,8 +1408,14 @@ jobs:
       - *ccache_decide_save_step
       - *ccache_save_step
 
+      - *windows_profile_start_step
+
       - name: Test world
         run: *meson_test_world_cmd
+
+      - *windows_profile_stop_step
+      - *windows_profile_fold_step
+      - *windows_profile_upload_step
 
       - *resmon_stop_step
       - wait: resmon
