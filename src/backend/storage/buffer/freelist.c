@@ -562,6 +562,39 @@ FreeAccessStrategy(BufferAccessStrategy strategy)
 }
 
 /*
+ * Pin an unpinned ring buffer with usage count zero or one. Return the state
+ * we pinned, or the state that made the buffer ineligible.
+ */
+static bool
+TryPinRingBuffer(BufferDesc *buf, uint64 *buf_state)
+{
+	uint64		old_state = pg_atomic_read_u64(&buf->state);
+
+	for (;;)
+	{
+		if (BUF_STATE_GET_REFCOUNT(old_state) != 0 ||
+			BUF_STATE_GET_USAGECOUNT(old_state) > 1)
+		{
+			*buf_state = old_state;
+			return false;
+		}
+
+		if (unlikely(old_state & BM_LOCKED))
+		{
+			old_state = WaitBufHdrUnlocked(buf);
+			continue;
+		}
+
+		*buf_state = old_state + BUF_REFCOUNT_ONE;
+		if (pg_atomic_compare_exchange_u64(&buf->state, &old_state, *buf_state))
+		{
+			TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
+			return true;
+		}
+	}
+}
+
+/*
  * GetBufferFromRing -- returns a buffer from the ring, or NULL if the
  *		ring is empty / not usable.
  *
@@ -573,9 +606,6 @@ GetBufferFromRing(BufferAccessStrategy strategy, uint64 *buf_state)
 {
 	BufferDesc *buf;
 	Buffer		bufnum;
-	uint64		old_buf_state;
-	uint64		local_buf_state;	/* to avoid repeated (de-)referencing */
-
 
 	/* Advance to next ring slot */
 	if (++strategy->current >= strategy->nbuffers)
@@ -592,52 +622,8 @@ GetBufferFromRing(BufferAccessStrategy strategy, uint64 *buf_state)
 
 	buf = GetBufferDescriptor(bufnum - 1);
 
-	/*
-	 * Check whether the buffer can be used and pin it if so. Do this using a
-	 * CAS loop, to avoid having to lock the buffer header.
-	 */
-	old_buf_state = pg_atomic_read_u64(&buf->state);
-	for (;;)
-	{
-		local_buf_state = old_buf_state;
-
-		/*
-		 * If the buffer is pinned we cannot use it under any circumstances.
-		 *
-		 * If usage_count is 0 or 1 then the buffer is fair game (we expect 1,
-		 * since our own previous usage of the ring element would have left it
-		 * there, but it might've been decremented by clock-sweep since then).
-		 * A higher usage_count indicates someone else has touched the buffer,
-		 * so we shouldn't re-use it.
-		 */
-		if (BUF_STATE_GET_REFCOUNT(local_buf_state) != 0
-			|| BUF_STATE_GET_USAGECOUNT(local_buf_state) > 1)
-			break;
-
-		/* See equivalent code in PinBuffer() */
-		if (unlikely(local_buf_state & BM_LOCKED))
-		{
-			old_buf_state = WaitBufHdrUnlocked(buf);
-			continue;
-		}
-
-		/* pin the buffer if the CAS succeeds */
-		local_buf_state += BUF_REFCOUNT_ONE;
-
-		if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
-										   local_buf_state))
-		{
-			*buf_state = local_buf_state;
-
-			TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
-			return buf;
-		}
-	}
-
-	/*
-	 * Tell caller to allocate a new buffer with the normal allocation
-	 * strategy.  He'll then replace this ring element via AddBufferToRing.
-	 */
+	if (TryPinRingBuffer(buf, buf_state))
+		return buf;
 	return NULL;
 }
 
