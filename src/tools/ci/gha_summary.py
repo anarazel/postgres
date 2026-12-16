@@ -24,6 +24,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -112,6 +113,12 @@ def collect_job(args):
         json.dump(job, f)
     with open(os.path.join(args.output, 'tests.json'), 'w') as f:
         json.dump(list(tests.values()), f)
+
+    # The build's ninja log, which has the duration of each build step.  It's
+    # a hidden file, which upload-artifact skips by default.
+    ninja_log = os.path.join(args.build, '.ninja_log')
+    if os.path.exists(ninja_log):
+        shutil.copyfile(ninja_log, os.path.join(args.output, 'ninja-log.txt'))
 
     # Print the most CPU intensive tests, to see them without the summary job
     used = [e for e in tests.values() if 'usage' in e]
