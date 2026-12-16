@@ -937,16 +937,43 @@ jobs:
       - *ccache_decide_save_step
       - *ccache_save_step
 
-      - name: Test world
-        env:
-          # ulimit -n: the default of 256 is pretty low
-          #
-          # MESON_TESTTHREADS: with one test per CPU, about a fifth of the CPU
-          # time stays idle, so run one more test than there are CPUs
-          ADDITIONAL_SETUP: |
-            ulimit -n 1024
-            export MESON_TESTTHREADS=$(( $(sysctl -n hw.ncpu) + 1 ))
-        run: *meson_test_world_cmd
+      # Run the three tests running the main regression schedule together,
+      # alternating between synchronous_commit on and off, on the same VM.
+      - name: Compare synchronous_commit on and off
+        run: |
+          ulimit -n 1024
+          echo ::group::test_setup
+          meson test ${{env.MTEST_ARGS}} --suite setup --logbase setup || exit 1
+          echo ::endgroup::
+          tests="regress/regress pg_upgrade/002_pg_upgrade test_plan_advice/001_replan_regress"
+          for round in 1 2 3; do
+            for sc in on off; do
+              printf 'synchronous_commit = %s\n' "$sc" > "$RUNNER_TEMP/sc.conf"
+              iostat -Id > "$RUNNER_TEMP/io-before"
+              TEMP_CONFIG="$RUNNER_TEMP/sc.conf" PG_TEST_SYNCHRONOUS_COMMIT=$sc \
+                meson test ${{env.MTEST_ARGS}} --no-suite setup --num-processes 3 --logbase "sc-$sc-$round" $tests || exit 1
+              iostat -Id > "$RUNNER_TEMP/io-after"
+              echo "round $round, synchronous_commit=$sc: iostat before/after"
+              cat "$RUNNER_TEMP/io-before" "$RUNNER_TEMP/io-after"
+            done
+          done
+          python3 - <<'EOF'
+          import json, re, statistics
+          res = {}
+          for rnd in (1, 2, 3):
+              for sc in ('on', 'off'):
+                  for l in open(f'build/meson-logs/sc-{sc}-{rnd}.json'):
+                      t = json.loads(l)
+                      m = re.search(r'# resource usage: wall ([\d.]+)s, user ([\d.]+)s, system ([\d.]+)s', t.get('stdout') or '')
+                      res.setdefault((t['name'], sc), []).append(
+                          (t['duration'], float(m.group(2)) + float(m.group(3)) if m else None))
+          for name in sorted({n for n, _ in res}):
+              on = [d for d, _ in res[(name, 'on')]]
+              off = [d for d, _ in res[(name, 'off')]]
+              print(f"{name}: on {[round(x, 1) for x in on]} off {[round(x, 1) for x in off]} "
+                    f"median {statistics.median(on):.1f} -> {statistics.median(off):.1f} s "
+                    f"({100 * (statistics.median(off) / statistics.median(on) - 1):+.1f}%)")
+          EOF
 
       - name: Stop powermetrics
         if: ${{ always() }}

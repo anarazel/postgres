@@ -252,6 +252,9 @@ $oldnode->append_conf('postgresql.conf', 'wal_level = replica');
 # filled last WAL page, which the next commit writes again.  Over the
 # regression tests that adds up to a lot of writes.
 $oldnode->append_conf('postgresql.conf', 'synchronous_commit = off');
+$oldnode->append_conf('postgresql.conf',
+	"synchronous_commit = $ENV{PG_TEST_SYNCHRONOUS_COMMIT}")
+  if defined $ENV{PG_TEST_SYNCHRONOUS_COMMIT};
 
 # The OID counter is 8 bytes wide, check that it is carried across the
 # test.  Older versions may not support 8-byte OIDs, so skip in this case.

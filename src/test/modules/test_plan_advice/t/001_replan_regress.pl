@@ -25,6 +25,9 @@ synchronous_commit=off
 pg_plan_advice.always_explain_supplied_advice=false
 pg_plan_advice.feedback_warnings=true
 EOM
+$node->append_conf('postgresql.conf',
+	"synchronous_commit = $ENV{PG_TEST_SYNCHRONOUS_COMMIT}")
+  if defined $ENV{PG_TEST_SYNCHRONOUS_COMMIT};
 $node->start;
 
 my $srcdir = abs_path("../../../..");
