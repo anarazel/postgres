@@ -53,6 +53,18 @@ if host_system == 'windows' and cc.get_id() == 'msvc'
   if ldap.found()
     backend_link_args += '/DELAYLOAD:wldap32.dll'
   endif
+  # TESTING: With pg_strong_random() not using OpenSSL on Windows, most
+  # processes don't need OpenSSL.  See libpq's meson.build for the names.
+  if ssl.found() and ssl.type_name() != 'internal'
+    ssl_dll_version = ssl.version().split('.')[0]
+    if ssl_dll_version == '1'
+      ssl_dll_version = '1_1'
+    endif
+    ssl_dll_arch = {'x86_64': '-x64', 'aarch64': '-arm64'}.get(host_cpu, '')
+    foreach lib : ['libcrypto', 'libssl']
+      backend_link_args += '/DELAYLOAD:@0@-@1@@2@.dll'.format(lib, ssl_dll_version, ssl_dll_arch)
+    endforeach
+  endif
 endif
 
 

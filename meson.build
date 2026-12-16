@@ -373,6 +373,7 @@ elif host_system == 'windows'
   endif
 
   os_deps += cc.find_library('ws2_32', required: true)
+  os_deps += cc.find_library('bcrypt', required: true)
   secur32_dep = cc.find_library('secur32', required: true)
   backend_deps += secur32_dep
   libpq_deps += secur32_dep
