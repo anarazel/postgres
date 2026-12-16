@@ -1189,6 +1189,7 @@ jobs:
           if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
           Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
 
+      # TESTING: optimize (/O2), but keep the debug CRT (/MDd)
       - name: Configure
         run: |
           call "%VCVARSALL%" x64
@@ -1196,7 +1197,8 @@ jobs:
             --backend ninja ^
             ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
             ${{env.MESON_FEATURES}} ^
-            --buildtype debug ^
+            --buildtype debugoptimized ^
+            -Db_vscrt=mdd ^
             -Db_pch=true ^
             -DTAR=${{env.TAR}} ^
             build
