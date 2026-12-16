@@ -24,6 +24,7 @@
 
 #include <ctype.h>
 
+#include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
 #include "utils/datetime.h"
@@ -280,6 +281,8 @@ ParseTzFile(const char *filename, int depth,
 	char		share_path[MAXPGPATH];
 	char		file_path[MAXPGPATH];
 	FILE	   *tzFile;
+	StringInfoData contents;
+	char	   *nextline;
 	char		tzbuf[1024];
 	char	   *line;
 	tzEntry		tzentry;
@@ -357,22 +360,42 @@ ParseTzFile(const char *filename, int depth,
 		return -1;
 	}
 
-	while (!feof(tzFile))
+	/*
+	 * Read the whole file at once.  Reading it line by line with fgets() is
+	 * slow with some C libraries, and every child process parses the files
+	 * again in EXEC_BACKEND builds.
+	 */
+	initStringInfo(&contents);
+	for (;;)
 	{
-		lineno++;
-		if (fgets(tzbuf, sizeof(tzbuf), tzFile) == NULL)
-		{
-			if (ferror(tzFile))
-			{
-				GUC_check_errmsg("could not read time zone file \"%s\": %m",
-								 filename);
-				n = -1;
-				break;
-			}
-			/* else we're at EOF after all */
+		size_t		nread;
+
+		enlargeStringInfo(&contents, 8192);
+		nread = fread(contents.data + contents.len, 1,
+					  contents.maxlen - contents.len - 1, tzFile);
+		if (nread == 0)
 			break;
-		}
-		if (strlen(tzbuf) == sizeof(tzbuf) - 1)
+		contents.len += nread;
+		contents.data[contents.len] = '\0';
+	}
+	if (ferror(tzFile))
+	{
+		GUC_check_errmsg("could not read time zone file \"%s\": %m",
+						 filename);
+		FreeFile(tzFile);
+		pfree(contents.data);
+		return -1;
+	}
+	FreeFile(tzFile);
+
+	nextline = contents.data;
+	while (*nextline)
+	{
+		char	   *eol = strchr(nextline, '\n');
+		size_t		len = eol ? eol - nextline + 1 : strlen(nextline);
+
+		lineno++;
+		if (len >= sizeof(tzbuf) - 1)
 		{
 			/* the line is too long for tzbuf */
 			GUC_check_errmsg("line is too long in time zone file \"%s\", line %d",
@@ -380,11 +403,12 @@ ParseTzFile(const char *filename, int depth,
 			n = -1;
 			break;
 		}
+		memcpy(tzbuf, nextline, len);
+		tzbuf[len] = '\0';
+		nextline += len;
 
 		/* skip over whitespace */
-		line = tzbuf;
-		while (*line && isspace((unsigned char) *line))
-			line++;
+		line = tzbuf + strspn(tzbuf, " \t\n\r\f\v");
 
 		if (*line == '\0')		/* empty line */
 			continue;
@@ -433,7 +457,7 @@ ParseTzFile(const char *filename, int depth,
 			break;
 	}
 
-	FreeFile(tzFile);
+	pfree(contents.data);
 
 	return n;
 }
