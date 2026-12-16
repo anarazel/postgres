@@ -117,11 +117,26 @@ pgwin32_putenv(const char *envval)
 	return _putenv(envval);
 }
 
+/*
+ * Does the process environment have the variable set to the value?  Values
+ * longer than our buffer are treated as differing.
+ */
+static bool
+process_env_equals(const char *name, const char *value)
+{
+	char		buf[1024];
+	DWORD		len;
+
+	len = GetEnvironmentVariable(name, buf, sizeof(buf));
+	return len > 0 && len < sizeof(buf) && strcmp(buf, value) == 0;
+}
+
 int
 pgwin32_setenv(const char *name, const char *value, int overwrite)
 {
 	int			res;
 	char	   *envstr;
+	const char *cur;
 
 	/* Error conditions, per POSIX */
 	if (name == NULL || name[0] == '\0' || strchr(name, '=') != NULL ||
@@ -131,8 +146,19 @@ pgwin32_setenv(const char *name, const char *value, int overwrite)
 		return -1;
 	}
 
+	cur = getenv(name);
+
 	/* No work if variable exists and we're not to replace it */
-	if (overwrite == 0 && getenv(name) != NULL)
+	if (overwrite == 0 && cur != NULL)
+		return 0;
+
+	/*
+	 * No work if our CRT and the process environment already have the value.
+	 * Updating all CRTs is expensive, and child processes often set variables
+	 * to the values they inherited, e.g. in pg_perm_setlocale().
+	 */
+	if (cur != NULL && strcmp(cur, value) == 0 &&
+		process_env_equals(name, value))
 		return 0;
 
 	envstr = (char *) malloc(strlen(name) + strlen(value) + 2);
@@ -158,6 +184,10 @@ pgwin32_unsetenv(const char *name)
 		errno = EINVAL;
 		return -1;
 	}
+
+	/* No work if neither our CRT nor the process environment has it */
+	if (getenv(name) == NULL && GetEnvironmentVariable(name, NULL, 0) == 0)
+		return 0;
 
 	envbuf = (char *) malloc(strlen(name) + 2);
 	if (!envbuf)
