@@ -42,12 +42,17 @@ backend_link_depends = []
 
 
 # On Windows also make the backend depend on dbghelp, for backtrace support.
-# Delay-load it, so that only processes printing a backtrace load it and the
-# DLLs it depends on, rather than every process at startup.
+#
+# Delay-load DLLs only needed in rare cases, so that only processes needing
+# them load them and the DLLs they depend on, rather than every process at
+# startup: dbghelp for printing backtraces, wldap32 for LDAP authentication.
 if host_system == 'windows' and cc.get_id() == 'msvc'
   backend_build_deps += cc.find_library('dbghelp')
   backend_build_deps += cc.find_library('delayimp')
   backend_link_args += '/DELAYLOAD:dbghelp.dll'
+  if ldap.found()
+    backend_link_args += '/DELAYLOAD:wldap32.dll'
+  endif
 endif
 
 
