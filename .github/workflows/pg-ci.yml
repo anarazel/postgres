@@ -1248,7 +1248,13 @@ jobs:
         -Dnls=disabled
 
       CCACHE_MAXSIZE: "500M"
-      CCACHE_SLOPPINESS: pch_defines,time_macros
+      # Without pch_defines ccache doesn't cache creating precompiled
+      # headers. That's intentional: As meson invokes the compiler as "cc",
+      # ccache doesn't know it's gcc, and considers a cached precompiled
+      # header stale once any header it includes has a new mtime. That's
+      # always the case in a new run, so caching them would only waste
+      # space.
+      CCACHE_SLOPPINESS: time_macros
       CCACHE_DEPEND: 1
 
     defaults:
