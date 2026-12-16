@@ -1208,6 +1208,13 @@ jobs:
           # by prepending to MTEST_TARGET, but a more complicated solution
           # doesn't seem worth it.
           MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
+          # The tests find the OpenSSL DLLs via PATH, where other software on
+          # the image comes first with its own copies, e.g. MySQL.  Put the
+          # directory of the OpenSSL the build uses first, so the tests use
+          # it, and the DLLs are found without searching most of PATH.
+          ADDITIONAL_SETUP: |
+            if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
+            set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
         run: *meson_test_world_cmd
 
       - *resmon_stop_step
