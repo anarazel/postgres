@@ -69,6 +69,23 @@ libpq_st = static_library('libpq',
 libpq_targets += libpq_st
 endif
 
+libpq_so_link_args = [export_fmt.format(export_file.full_path())]
+libpq_so_deps = [frontend_shlib_code, libpq_deps]
+
+# With MSVC, delay-load DLLs most uses of libpq don't need, so that programs
+# using libpq don't load them and the DLLs they depend on at startup: wldap32
+# for LDAP service lookups.
+if host_system == 'windows' and cc.get_id() == 'msvc'
+  libpq_delayload = []
+  if ldap_r.found()
+    libpq_delayload += 'wldap32.dll'
+  endif
+  foreach dll : libpq_delayload
+    libpq_so_link_args += '/DELAYLOAD:' + dll
+  endforeach
+  libpq_so_deps += cc.find_library('delayimp')
+endif
+
 if build_shared_lib
 libpq_so = shared_library('libpq',
   libpq_sources + libpq_so_sources,
@@ -78,9 +95,9 @@ libpq_so = shared_library('libpq',
   version: '5.' + pg_version_major.to_string(),
   soversion: host_system not in ['aix', 'windows'] ? '5' : '',
   darwin_versions: ['5', '5.' + pg_version_major.to_string()],
-  dependencies: [frontend_shlib_code, libpq_deps],
+  dependencies: libpq_so_deps,
   link_depends: export_file,
-  link_args: export_fmt.format(export_file.full_path()),
+  link_args: libpq_so_link_args,
   kwargs: default_lib_args,
 )
 libpq_targets += libpq_so
