@@ -1029,6 +1029,12 @@ jobs:
         -Dssl=openssl
         -Dtap_tests=enabled
 
+      # ccache supports MSVC if the debug information is in the object files
+      # (/Z7, which meson uses), not in PDBs (/Zi).
+      CCACHE_MAXSIZE: "1G"
+      CCACHE_SLOPPINESS: pch_defines,time_macros
+      CCACHE_DEPEND: 1
+
     defaults:
       run:
         shell: cmd
@@ -1154,6 +1160,22 @@ jobs:
           if (!$?) { throw 'cmdfail' }
           echo ::endgroup::
 
+      # Strawberry Perl ships a ccache, which meson would pick up otherwise.
+      # Use a known version, first in PATH.
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          $version = '4.14.4'
+          $sha256 = 'e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e'
+          $zip = "$env:RUNNER_TEMP\ccache.zip"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$version/ccache-$version-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha256) { throw "unexpected checksum of $zip" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $dir = "$env:RUNNER_TEMP\ccache-$version-windows-x86_64"
+          & "$dir\ccache.exe" --version
+          if (!$?) { throw 'cmdfail' }
+          Add-Content $env:GITHUB_PATH $dir
+
       - &window_setup_hosts_step
         name: Setup hosts file
         shell: pwsh
@@ -1183,6 +1205,11 @@ jobs:
           if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
           Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
 
+      # Both slices build the same, so they share the cache (the key contains
+      # the job's name, not the slice).
+      - *ccache_restore_default_step
+      - *ccache_restore_branch_step
+
       - name: Configure
         run: |
           call "%VCVARSALL%" x64
@@ -1200,6 +1227,25 @@ jobs:
           call "%VCVARSALL%" x64
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
+
+      # Like ccache_decide_save_step, but using "python", like the other
+      # steps of this job.
+      - name: "ccache: Decide whether to upload"
+        id: ccache-decide
+        if: |
+          always() &&
+          steps.ccache-restore-branch.conclusion == 'success'
+        run: python src/tools/ci/gha_ccache_decide.py
+
+      # Only one slice can save the shared cache.
+      - name: "ccache: Upload cache"
+        uses: actions/cache/save@v5
+        if: |
+          always() && matrix.slice == 1 &&
+          steps.ccache-decide.outputs.should_save == 'true'
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-restore-branch.outputs.cache-primary-key }}
 
       - name: Test world
         env:
