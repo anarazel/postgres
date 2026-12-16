@@ -939,8 +939,13 @@ jobs:
 
       - name: Test world
         env:
-          # default is 256, pretty low
-          ADDITIONAL_SETUP: ulimit -n 1024
+          # ulimit -n: the default of 256 is pretty low
+          #
+          # MESON_TESTTHREADS: with one test per CPU, about a fifth of the CPU
+          # time stays idle, so run one more test than there are CPUs
+          ADDITIONAL_SETUP: |
+            ulimit -n 1024
+            export MESON_TESTTHREADS=$(( $(sysctl -n hw.ncpu) + 1 ))
         run: *meson_test_world_cmd
 
       - name: Stop powermetrics
