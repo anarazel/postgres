@@ -8233,6 +8233,18 @@ pqGetHomeDirectory(char *buf, int bufsize)
 	}
 #else
 	char		tmppath[MAX_PATH];
+	const char *appdata;
+
+	/*
+	 * Prefer the APPDATA environment variable, which normally names the same
+	 * directory, to avoid loading shell32.dll and, with it, user32.dll.
+	 */
+	appdata = getenv("APPDATA");
+	if (appdata && appdata[0])
+	{
+		snprintf(buf, bufsize, "%s/postgresql", appdata);
+		return true;
+	}
 
 	ZeroMemory(tmppath, sizeof(tmppath));
 	if (SHGetFolderPath(NULL, CSIDL_APPDATA, NULL, 0, tmppath) != S_OK)
