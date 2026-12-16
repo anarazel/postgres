@@ -74,11 +74,25 @@ libpq_so_deps = [frontend_shlib_code, libpq_deps]
 
 # With MSVC, delay-load DLLs most uses of libpq don't need, so that programs
 # using libpq don't load them and the DLLs they depend on at startup: wldap32
-# for LDAP service lookups.
+# for LDAP service lookups, OpenSSL for SSL connections and some
+# authentication methods, shell32 for finding the user's application data
+# directory.
 if host_system == 'windows' and cc.get_id() == 'msvc'
-  libpq_delayload = []
+  libpq_delayload = ['shell32.dll']
   if ldap_r.found()
     libpq_delayload += 'wldap32.dll'
+  endif
+  # The names of the OpenSSL DLLs depend on its version and the architecture,
+  # e.g. libcrypto-3-x64.dll.  Without a version, don't guess.
+  if ssl.found() and ssl.type_name() != 'internal'
+    ssl_dll_version = ssl.version().split('.')[0]
+    if ssl_dll_version == '1'
+      ssl_dll_version = '1_1'
+    endif
+    ssl_dll_arch = {'x86_64': '-x64', 'aarch64': '-arm64'}.get(host_cpu, '')
+    foreach lib : ['libcrypto', 'libssl']
+      libpq_delayload += '@0@-@1@@2@.dll'.format(lib, ssl_dll_version, ssl_dll_arch)
+    endforeach
   endif
   foreach dll : libpq_delayload
     libpq_so_link_args += '/DELAYLOAD:' + dll
