@@ -1003,7 +1003,7 @@ jobs:
       needs.setup.outputs.windows == 'true' &&
       needs.sanity-check.result != 'failure'
     runs-on: ${{ needs.setup.outputs.runs_on_windows }}
-    timeout-minutes: 60
+    timeout-minutes: 150
 
     # As described at the top of the task, split the tests across two runners
     # for performance. The gains from additional concurrency diminish
@@ -1189,39 +1189,114 @@ jobs:
           if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
           Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
 
-      - name: Configure
+      # TESTING: compare the build and test times of several optimization
+      # flag combinations on the same machine, all with the debug CRT.  Slice
+      # 2 builds and tests the variants in reverse order, to balance out
+      # order effects.
+      - name: Configure and build
+        shell: python
         run: |
-          call "%VCVARSALL%" x64
-          meson setup ^
-            --backend ninja ^
-            ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
-            ${{env.MESON_FEATURES}} ^
-            --buildtype debug ^
-            -Db_pch=true ^
-            -DTAR=${{env.TAR}} ^
-            build
-
-      - name: Build
-        run: |
-          call "%VCVARSALL%" x64
-          ninja -C build ${{env.MBUILD_TARGET}} || exit 1
-          ninja -C build -t missingdeps
+          import json, shutil, subprocess, time
+          variants = [
+              ['build', '/Od', ['--buildtype', 'debug']],
+              ['build-odob1', '/Od /Ob1 /Oi', ['--buildtype', 'debug', '-Dc_args=/Ob1 /Oi']],
+              ['build-o1', '/O1', ['-Ddebug=true', '-Doptimization=1', '-Db_vscrt=mdd']],
+              ['build-o2ob1', '/O2 /Ob1', ['--buildtype', 'debugoptimized', '-Db_vscrt=mdd', '-Dc_args=/Ob1']],
+              ['build-o2', '/O2', ['--buildtype', 'debugoptimized', '-Db_vscrt=mdd']],
+          ]
+          order = list(range(len(variants)))
+          if ${{ matrix.slice }} == 2:
+              order.reverse()
+          out = subprocess.run(r'call "${{ env.VCVARSALL }}" x64 >nul && set', shell=True,
+                               check=True, capture_output=True, text=True).stdout
+          env = dict(l.split('=', 1) for l in out.splitlines() if '=' in l[1:] and l[0] != '=')
+          path = next(v for k, v in env.items() if k.upper() == 'PATH')
+          tools = {t: shutil.which(t, path=path) for t in ('meson', 'ninja')}
+          common = '${{ env.MESON_COMMON_PG_CONFIG_ARGS }} ${{ env.MESON_FEATURES }} -Db_pch=true -DTAR=${{ env.TAR }}'.split()
+          for d, flags, args in (variants[i] for i in order):
+              print(f'::group::{d} ({flags}) setup', flush=True)
+              subprocess.run([tools['meson'], 'setup', '--backend', 'ninja', *common, *args, d],
+                             env=env, check=True)
+              print('::endgroup::', flush=True)
+          times = {}
+          for d, flags, _ in (variants[i] for i in order):
+              print(f'::group::{d} ({flags}) build', flush=True)
+              start = time.monotonic()
+              subprocess.run([tools['ninja'], '-C', d, *'${{ env.MBUILD_TARGET }}'.split()],
+                             env=env, check=True)
+              times[d] = time.monotonic() - start
+              print('::endgroup::', flush=True)
+              print(f'{d} ({flags}): {times[d]:.0f}s', flush=True)
+          json.dump({'variants': variants, 'order': order, 'meson': tools['meson']},
+                    open('variants.json', 'w'))
+          json.dump(times, open('build-times.json', 'w'))
 
       - name: Test world
-        env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
-          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
-          # The tests find the OpenSSL DLLs via PATH, where other software on
-          # the image comes first with its own copies, e.g. MySQL.  Put the
-          # directory of the OpenSSL the build uses first, so the tests use
-          # it, and the DLLs are found without searching most of PATH.
-          ADDITIONAL_SETUP: |
-            if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
-            set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
-        run: *meson_test_world_cmd
+        shell: python
+        run: |
+          import json, os, subprocess, sys, time
+          if not os.path.exists(r'C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll'):
+              sys.exit(r'no OpenSSL DLLs in C:\Program Files\OpenSSL\bin')
+          os.environ['PATH'] = r'C:\Program Files\OpenSSL\bin;' + os.environ['PATH']
+          v = json.load(open('variants.json'))
+          times, failed = {}, []
+          for d, flags, _ in (v['variants'][i] for i in v['order']):
+              args = [v['meson'], 'test', '-C', d, '--print-errorlogs', '--no-rebuild']
+              print(f'::group::{d} ({flags}) test_setup', flush=True)
+              subprocess.run(args + ['--suite', 'setup', '--logbase', 'setup'], check=True)
+              print('::endgroup::', flush=True)
+              print(f'::group::{d} ({flags})', flush=True)
+              start = time.monotonic()
+              r = subprocess.run(args + ['--no-suite', 'setup', '--slice', '${{ matrix.slice }}/${{ matrix.num_slices }}'])
+              times[d] = time.monotonic() - start
+              print('::endgroup::', flush=True)
+              print(f'{d} ({flags}): {times[d]:.0f}s, exit code {r.returncode}', flush=True)
+              if r.returncode != 0:
+                  failed.append(d)
+          json.dump(times, open('test-times.json', 'w'))
+          if failed:
+              sys.exit(f'tests failed in {failed}')
+
+      - name: Compare the variants
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import glob, json, os
+          v = json.load(open('variants.json'))
+          bt, tt = json.load(open('build-times.json')), json.load(open('test-times.json'))
+          def ninja_sum(d):
+              edges = set()
+              for l in open(f'{d}/.ninja_log'):
+                  if not l.startswith('#'):
+                      s, e, _, _, h = l.rstrip('\n').split('\t')
+                      edges.add((int(s), int(e), h))
+              return sum(e - s for s, e, h in edges) / 1000
+          def tests(d):
+              r = {}
+              for l in open(f'{d}/meson-logs/testlog.json'):
+                  t = json.loads(l)
+                  r[t['name'].split(' - ')[-1].split(':', 1)[-1]] = {'wall': t['duration']}
+              for p in glob.glob(f'{d}/testrun/*/*/resource_usage.json'):
+                  u = json.load(open(p))
+                  name = '/'.join(p.replace('\\', '/').split('/')[-3:-1])
+                  if name in r:
+                      r[name]['cpu'] = u['user_s'] + u['system_s']
+              return r
+          res = {d: tests(d) for d, _, _ in v['variants']}
+          names = set.intersection(*(set(n for n, t in r.items() if 'cpu' in t) for r in res.values()))
+          base = {'build': bt['build'], 'ninja': ninja_sum('build'), 'step': tt['build'],
+                  'wall': sum(res['build'][n]['wall'] for n in names),
+                  'cpu': sum(res['build'][n]['cpu'] for n in names)}
+          print(f'{len(names)} tests; build: build wall, ninja: sum of ninja edge durations,')
+          print('step: test step wall, wall/cpu: sum over tests of wall and CPU time')
+          print(f'{"flags":14} {"build":>12} {"ninja":>14} {"postgres.exe":>12} {"step":>12} {"wall":>13} {"cpu":>13}')
+          for d, flags, _ in v['variants']:
+              x = {'build': bt[d], 'ninja': ninja_sum(d), 'step': tt[d],
+                   'wall': sum(res[d][n]['wall'] for n in names),
+                   'cpu': sum(res[d][n]['cpu'] for n in names)}
+              c = {k: f'{x[k]:.0f}s {100 * (x[k] / base[k] - 1):+4.0f}%' for k in x}
+              size = os.path.getsize(f'{d}/src/backend/postgres.exe') / 2**20
+              print(f'{flags:14} {c["build"]:>12} {c["ninja"]:>14} {size:10.1f}MB {c["step"]:>12} {c["wall"]:>13} {c["cpu"]:>13}')
 
       - *resmon_stop_step
       - wait: resmon
