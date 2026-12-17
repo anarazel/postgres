@@ -64,6 +64,10 @@ set of containers, which would be wasteful (both in space and time).
 These containers / images are built, on a daily basis, from the specifications
 in github.com/anarazel/pg-vm-images/
 
+To test newly built containers before they are used by everyone, pg-vm-images
+runs .github/workflows/pg-ci.yml of each supported branch as a reusable
+workflow (workflow_call), with inputs pointing it to the new containers.
+
 
 Controlling CI via commit messages
 ==================================
