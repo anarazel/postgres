@@ -15,6 +15,34 @@ on:
   # adding the 'pull_request' event, as naively doing so would often lead to
   # running CI twice.
 
+  # Allows other repositories to run this workflow, e.g. to test newly built
+  # CI containers before they are used by everyone. The source tested is the
+  # commit this workflow file is from, not one from the calling repository.
+  #
+  # As label is required, expressions below use inputs.label != '' to detect
+  # being called.
+  workflow_call:
+    inputs:
+      label:
+        description: >-
+          Distinguishes multiple invocations within one run of the calling
+          workflow, typically the name of the postgres branch. Used in
+          concurrency groups, cache keys and artifact names, therefore must
+          not contain '/'.
+        type: string
+        required: true
+      container_repo:
+        description: Overrides CONTAINER_REPO
+        type: string
+      container_tag:
+        description: Overrides CONTAINER_TAG
+        type: string
+      os_only:
+        description: >-
+          Space separated list of jobs to run, in the format of the ci-os-only
+          commit message directive
+        type: string
+
 # Restrict GITHUB_TOKEN to the minimum the jobs need: reading repo
 # contents during checkout.
 permissions:
@@ -26,9 +54,15 @@ concurrency:
   # neither want to wait for prior runs, nor to cancel them, so that each
   # separately pushed commit is tested.  We achieve that by setting a unique
   # concurrency group when on such a branch.
+  #
+  # When called from another workflow, github.workflow and github.ref are the
+  # caller's. Without including the label, the group would conflict with the
+  # caller's group and with other invocations in the same run.
   group: |
     ${{github.workflow }}-${{
-    case(github.ref == 'refs/heads/master' ||
+    case(inputs.label != '',
+         format('{0}-{1}', github.run_id, inputs.label),
+         github.ref == 'refs/heads/master' ||
          (startsWith(github.ref, 'refs/heads/REL_') && endsWith(github.ref, '_STABLE')),
          github.run_id,
          github.ref)
@@ -76,9 +110,12 @@ env:
   #
   # The containers are named
   # ghcr.io/anarazel/pg-vm-images/<branch>/linux_debian_ci/<debian version>/<ci-job>:<CONTAINER_TAG>
-  CONTAINER_REPO: ghcr.io/anarazel/pg-vm-images/main
+  #
+  # pg-vm-images overrides CONTAINER_REPO and CONTAINER_TAG via workflow_call
+  # inputs, to test new containers before tagging them as latest.
+  CONTAINER_REPO: ${{ inputs.container_repo || 'ghcr.io/anarazel/pg-vm-images/main' }}
   CONTAINER_LINUX_CI_NAME: linux_debian_ci/trixie
-  CONTAINER_TAG: latest
+  CONTAINER_TAG: ${{ inputs.container_tag || 'latest' }}
 
   # The full set of OS / job selectors recognized by the `ci-os-only:`
   # commit-message directive parsed in the `setup` job below.
@@ -88,7 +125,13 @@ env:
   # A few variables to make expressions later on shorter
   ###
 
-  ON_DEFAULT_BRANCH: ${{github.event.repository.default_branch == github.ref_name }}
+  # When called from another workflow, the caches are the calling
+  # repository's, and its branch names don't say which postgres branch is
+  # being tested. Key caches by the label instead, which makes the separate
+  # restore of the default branch's cache pointless.
+  ON_DEFAULT_BRANCH: >-
+    ${{ inputs.label != '' ||
+        github.event.repository.default_branch == github.ref_name }}
 
   # Note that we need to be careful to use a separator that can't be in branch
   # names, otherwise e.g. caches for 'master' might be restored on the
@@ -96,7 +139,7 @@ env:
   CACHE_PREFIX_DEFAULT: >-
     :${{ github.job }}:${{ github.event.repository.default_branch }}:
   CACHE_PREFIX_BRANCH: >-
-    :${{ github.job }}:${{ github.ref_name }}:
+    :${{ github.job }}:${{ inputs.label || github.ref_name }}:
   CACHE_SUFFIX: >-
     ${{ github.run_id }}:${{ github.run_attempt }}
 
@@ -113,9 +156,13 @@ jobs:
   # To make the lack of actual CI due to missing opt-in more visible, emit a
   # summary explaining how CI can be opted into and how the entire workflow,
   # including this warning, can be disabled.
+  #
+  # Being called from another workflow counts as opting in. Otherwise, as vars
+  # are the caller's, a call without the variable being set in the calling
+  # repository would skip all jobs and report success.
   warn-if-not-opted-in:
     name: Report if not opted into CI
-    if: ${{vars.PG_CI_ENABLED != '1'}}
+    if: ${{vars.PG_CI_ENABLED != '1' && inputs.label == ''}}
 
     # Can't use the output from the setup task here, so this has to be done
     # differently. To avoid having the same logic it in the setup job (which
@@ -151,7 +198,7 @@ jobs:
     name: Determine enabled jobs
     # Only run CI if repo owner opted in. If this task is skipped due to the
     # if, none of it's depending tasks (i.e. the actual CI tasks) run either.
-    if: ${{vars.PG_CI_ENABLED == '1'}}
+    if: ${{vars.PG_CI_ENABLED == '1' || inputs.label != ''}}
     runs-on: *setup_runs_on
     timeout-minutes: 1
     outputs:
@@ -210,7 +257,12 @@ jobs:
       - name: Parse ci-os-only
         id: os
         env:
-          MSG: ${{ github.event.head_commit.message }}
+          # When called from another workflow, the commit message is the
+          # caller's, use the os_only input instead.
+          MSG: >-
+            ${{ case(inputs.os_only != '', format('ci-os-only: {0}', inputs.os_only),
+                     inputs.label != '', '',
+                     github.event.head_commit.message) }}
         shell: bash
         run: |
           all_os=${CI_OS_ONLY_JOBS}
@@ -270,9 +322,15 @@ jobs:
     steps:
       - *nix_sysinfo_step
 
+      # Check out the commit this workflow file is from. Without specifying
+      # that explicitly, a called workflow would check out the caller's
+      # repository. For other triggers, this is the commit that triggered the
+      # workflow.
       - &checkout_step
         uses: actions/checkout@v6
         with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           fetch-depth: ${{ env.CLONE_DEPTH }}
 
       # We restore both the ccache from the default branch (typically master),
@@ -380,7 +438,9 @@ jobs:
         if: failure() && !cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: logs-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # Artifact names need to be unique within a run, which includes all
+          # invocations of this workflow by a caller.
+          name: logs-${{ inputs.label && format('{0}-', inputs.label) || '' }}${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
               **/*.log
               **/*.diffs
