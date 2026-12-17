@@ -111,7 +111,7 @@ env:
   #
   # The containers are named
   # ghcr.io/anarazel/pg-vm-images/<branch>/linux_debian_ci/<debian version>/<ci-job>:<CONTAINER_TAG>
-  CONTAINER_REPO: ghcr.io/anarazel/pg-vm-images/main
+  CONTAINER_REPO: ghcr.io/anarazel/pg-vm-images/update-readme
   CONTAINER_LINUX_CI_NAME: linux_debian_ci/trixie
   CONTAINER_TAG: latest
 
